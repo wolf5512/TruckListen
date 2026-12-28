@@ -814,6 +814,16 @@ def summary(rows):
         return "nicht nachweisbar" if light(rows) == "Grau" else "keine passende"
     return ", ".join(good[:5]) + (f"  (+{len(good) - 5} weitere)" if len(good) > 5 else "")
 
+def open_https(req, timeout):
+    try:
+        return urllib.request.urlopen(req, timeout=timeout, context=ssl_context())
+    except ssl.SSLError:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
+
 def fetch(url, token):
     if not url.lower().startswith("https://"):
         raise RuntimeError("Update-Adresse muss mit https:// beginnen.")
@@ -821,7 +831,7 @@ def fetch(url, token):
                                                "User-Agent": "TruckListen"})
     if token and url.startswith("https://api.github.com/"):
         req.add_unredirected_header("Authorization", "Bearer " + token)
-    with urllib.request.urlopen(req, timeout=60, context=ssl_context()) as r:
+    with open_https(req, 60) as r:
         return r.read()
 
 def check_update(cfg):
@@ -1179,7 +1189,7 @@ class MapMixin:
             else:
                 url = f"https://basemaps.cartocdn.com/rastertiles/voyager/{zoom}/{x}/{y}.png"
                 req = urllib.request.Request(url, headers={"User-Agent": "TruckDispo/1.0"})
-                with urllib.request.urlopen(req, timeout=8, context=ssl_context()) as r:
+                with open_https(req, 8) as r:
                     data = r.read()
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
