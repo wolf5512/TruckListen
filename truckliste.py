@@ -1,5 +1,5 @@
 """TruckListen - liest nur offizielle .scs-Dateien aus dem ETS2-Installationsordner."""
-import ctypes, hashlib, json, socket, os, queue, re, shutil, ssl, subprocess, sys, tempfile, threading, time, struct, traceback, urllib.request, zipfile, zlib
+import ctypes, hashlib, json, socket, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, struct, traceback, urllib.request, zipfile, zlib
 import tkinter as tk
 import base64, math
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -316,44 +316,6 @@ def cityhash64(s):
         w = weak(pos + 32, (z + w[1]) & M, (y + u64(pos + 16)) & M)
         z, x = x, z
     return h16((h16(v[0], w[0]) + mix(y) * K1 + z) & M, (h16(v[1], w[1]) + x) & M)
-
-def ssl_context():
-    """Nutzt unter Windows den nativen Zertifikatsspeicher; Prüfung bleibt aktiv."""
-    if os.name == "nt":
-        # Nicht zusätzlich ein eventuell veraltetes certifi-Bundle einmischen.
-        # Windows aktualisiert seine vertrauenswürdigen Stammzertifikate selbst.
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.verify_mode = ssl.CERT_REQUIRED
-        context.check_hostname = True
-        context.verify_flags |= getattr(ssl, "VERIFY_X509_TRUSTED_FIRST", 0)
-        try:
-            context.load_default_certs(ssl.Purpose.SERVER_AUTH)
-            return context
-        except (OSError, ssl.SSLError) as e:
-            log(f"Windows-Zertifikatsspeicher: {e}")
-            # Defekte Einträge überspringen und gültige Windows-Zertifikate einzeln laden.
-            for store in ("ROOT", "CA"):
-                try:
-                    entries = ssl.enum_certificates(store)
-                except OSError as store_error:
-                    log(f"Zertifikatsspeicher {store}: {store_error}")
-                    continue
-                for cert, encoding, trust in entries:
-                    if encoding == "x509_asn" and (trust is True or ssl.Purpose.SERVER_AUTH.oid in trust):
-                        try:
-                            context.load_verify_locations(cadata=cert)
-                        except ssl.SSLError:
-                            pass
-            return context
-
-    context = ssl.create_default_context()
-    context.verify_flags |= getattr(ssl, "VERIFY_X509_TRUSTED_FIRST", 0)
-    try:
-        import certifi
-        context.load_verify_locations(cafile=certifi.where())
-    except (ImportError, OSError, ssl.SSLError) as e:
-        log(f"certifi-Zertifikate nicht verfügbar: {e}")
-    return context
 
 def wanted(path, is_dir):
     top, *rest = path.split("/")
@@ -814,25 +776,29 @@ def summary(rows):
         return "nicht nachweisbar" if light(rows) == "Grau" else "keine passende"
     return ", ".join(good[:5]) + (f"  (+{len(good) - 5} weitere)" if len(good) > 5 else "")
 
-def open_https(req, timeout):
-    try:
-        return urllib.request.urlopen(req, timeout=timeout, context=ssl_context())
-    except ssl.SSLError:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
-
+def download_bytes(url, timeout, headers=None):
+    """HTTPS-Download mit Zertifikatsprüfung; unter Windows über curl.exe (Windows-Zertifikate)."""
+    if os.name == "nt" and shutil.which("curl.exe"):
+        cmd = ["curl.exe", "-sSLf", "--proto", "=https", "--proto-redir", "=https", "--max-time", str(timeout)]
+        for k, v in (headers or {}).items():
+            cmd += ["-H", f"{k}: {v}"]
+        cmd.append(url)
+        r = hidden(cmd, timeout + 5)
+        if r.returncode != 0:
+            log("curl: " + r.stdout[-300:].decode("utf-8", "replace"))
+            raise RuntimeError(f"Download fehlgeschlagen (curl {r.returncode})")
+        return r.stdout
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # Zertifikatsprüfung bleibt an
+        return r.read()
 
 def fetch(url, token):
     if not url.lower().startswith("https://"):
         raise RuntimeError("Update-Adresse muss mit https:// beginnen.")
-    req = urllib.request.Request(url, headers={"Accept": "application/octet-stream",
-                                               "User-Agent": "TruckListen"})
+    headers = {"Accept": "application/octet-stream", "User-Agent": "TruckListen"}
     if token and url.startswith("https://api.github.com/"):
-        req.add_unredirected_header("Authorization", "Bearer " + token)
-    with open_https(req, 60) as r:
-        return r.read()
+        headers["Authorization"] = "Bearer " + token
+    return download_bytes(url, 60, headers)
 
 def check_update(cfg):
     """Liest version.json: (info, sha256, Update oder stiller Fix vorhanden)."""
@@ -1011,8 +977,8 @@ draw(){layer.clearLayers();const zoom=map.getZoom(),near=zoom>=fitZoom+2,used=[]
 for(const [a,b] of d.ferries)if(d.cities[a].ll&&d.cities[b].ll&&shown(a)&&shown(b))L.polyline([d.cities[a].ll,d.cities[b].ll],{color:'#345',weight:1,dashArray:'5 4'}).addTo(layer);
 const tour=d.tour.map(k=>d.cities[k].ll).filter(Boolean);L.polyline(tour,{color:'#e6a100',weight:4}).addTo(layer);L.polyline(d.track,{color:'#7a1fa2',weight:3}).addTo(layer);
 for(const k of keys()){const q=d.cities[k],radius=zoom>=fitZoom+2?5.5:zoom===fitZoom+1?4:3;L.circleMarker(q.ll,{radius,color:zoom>=fitZoom+2?(q.port?'#111':'#fff'):'transparent',weight:zoom>=fitZoom+2&&(q.ok||q.port)?1:0,fillColor:col(q),fillOpacity:1}).on('click',()=>pick(k)).addTo(layer)}
-for(const k of keys().reverse()){const q=d.cities[k],must=k===sel||d.tour.includes(k);if(!must&&(!q.ok||!near))continue;
-const p=map.latLngToContainerPoint(q.ll),w=q.n.length*8,dx=zoom<=fitZoom?30:15,dy=zoom<=fitZoom?15:10;if(!must&&used.some(u=>Math.abs(u[0]-p.x)<(u[2]+w)/2+dx&&Math.abs(u[1]-p.y)<dy))continue;used.push([p.x,p.y,w]);
+for(const k of keys().reverse()){const q=d.cities[k],must=k===sel||d.tour.includes(k);if(!must&&!q.ok&&!near)continue;
+const p=map.latLngToContainerPoint(q.ll),w=q.n.length*8,dx=zoom<=fitZoom?30:near?2:14,dy=zoom<=fitZoom?33:near?19:26;if(!must&&used.some(u=>Math.abs(u[0]-p.x)<(u[2]+w)/2+dx&&Math.abs(u[1]-p.y)<dy))continue;used.push([p.x,p.y,w]);
 L.tooltip({permanent:true,direction:'right'}).setLatLng(q.ll).setContent(el('span',{textContent:q.n})).addTo(layer)}
 if(d.truck){const a=el('div',{textContent:'▲'});a.style.cssText='font-size:24px;color:#d00;transform:rotate('+d.truck.heading+'deg)';
 L.marker(d.truck.ll,{icon:L.divIcon({html:a,className:'',iconSize:[24,24]})}).addTo(layer)}}};map.on('zoomend',()=>d&&v.draw());return v}
@@ -1188,12 +1154,10 @@ class MapMixin:
                 data = path.read_bytes()
             else:
                 url = f"https://basemaps.cartocdn.com/rastertiles/voyager/{zoom}/{x}/{y}.png"
-                req = urllib.request.Request(url, headers={"User-Agent": "TruckDispo/1.0"})
-                with open_https(req, 8) as r:
-                    data = r.read()
+                data = download_bytes(url, 8, {"User-Agent": "TruckDispo/1.0"})
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
-        except OSError as e:
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
             log(f"Kachel {key}: {e}")
         self.q.put(("tile", (key, data)))
 
@@ -1246,8 +1210,8 @@ class MapMixin:
                           outline=("black" if info["port"] else "white" if info["ok"] else "") if zoom >= fit_zoom + 2 else "")
         first = [k for k in (self.picked, *self.tour) if k in self.cities]
         used, font = [], ("Segoe UI", max(9, self.fontsize.get() - 2), "bold")
-        label_candidates = first + [k for k in order[::-1] if near and self.cities[k]["ok"]]
-        min_dx, min_dy = (30, 15) if zoom <= fit_zoom else (18, 12)
+        label_candidates = first + [k for k in order[::-1] if near or self.cities[k]["ok"]]
+        min_dx, min_dy = (30, 15) if zoom <= fit_zoom else (2, 1) if near else (14, 8)
         for city in dict.fromkeys(label_candidates):
             x, y = at[city]
             if not (0 <= x <= w and 0 <= y <= h):
@@ -1309,9 +1273,11 @@ class MapMixin:
             return
         x, y, moved = self.drag
         self.auto_fit = False
+        before = self.view[1:]
         self.view[1] -= e.x - x
         self.view[2] -= e.y - y
-        self.canvas.move("all", e.x - x, e.y - y)
+        self.clamp_view(max(self.canvas.winfo_width(), 200), max(self.canvas.winfo_height(), 200))
+        self.canvas.move("all", before[0] - self.view[1], before[1] - self.view[2])
         self.drag = (e.x, e.y, moved + abs(e.x - x) + abs(e.y - y))
 
     def map_zoom(self, step, x, y):
