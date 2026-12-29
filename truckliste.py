@@ -196,14 +196,19 @@ def stamp(cfg):
     active = active_mods()
     return hashlib.sha256(json.dumps([mark, active]).encode()).hexdigest()
 
-RAM_SECTORS = []
+RAM_SECTORS = {}
+RAM_PRIORITY, RAM_ORDER = {}, threading.local()  # höhere Paketnummer (Mod) gewinnt
 RAM_SECTORS_LOCK = threading.Lock()
 SECTOR_RE = re.compile(r"^sec[+-]\d{4}[+-]\d{4}\.(?:base|aux)$", re.I)
 
 def keep_sector(name, data):
     if SECTOR_RE.match(Path(name).name):
         with RAM_SECTORS_LOCK:
-            RAM_SECTORS.append((Path(name).name, data))
+            key = f"{Path(name).parent.name}/{Path(name).name}".lower().lstrip("/")
+            number = getattr(RAM_ORDER, "number", 0)  # Pakete laufen parallel, daher nach Nummer
+            if number >= RAM_PRIORITY.get(key, -1):
+                RAM_PRIORITY[key] = number
+                RAM_SECTORS[key] = (Path(name).name, data)
         return True
     return False
 
@@ -222,7 +227,7 @@ def extract_mod(path, target):
                 for f in source.rglob("*"):
                     if f.is_file() and SECTOR_RE.match(f.name):
                         try:
-                            keep_sector(f.name, f.read_bytes())
+                            keep_sector(f.relative_to(path).as_posix(), f.read_bytes())
                             count += 1
                         except OSError as e:
                             log(f"Kartensektor {f}: {e}")
@@ -405,6 +410,7 @@ def unpack_hashfs(pack, target):
 def extract(cfg, out, status):
     with RAM_SECTORS_LOCK:
         RAM_SECTORS.clear()
+        RAM_PRIORITY.clear()
     game, tool = Path(cfg["game"]), Path(cfg["extractor"])
     packs = game_packs(game)
     if not (game / "def.scs").is_file():
@@ -417,6 +423,7 @@ def extract(cfg, out, status):
     parts = out / "_teile"
 
     def unpack(number, pack):
+        RAM_ORDER.number = number
         target = parts / f"{number:03}"
         target.mkdir(parents=True)
         ok = False
@@ -559,10 +566,11 @@ def scan_depots(out, d, status):
     """Firmen-Einträge der Kartensektoren: Stadt (8), Prefab (8), Firma (8)."""
     cities = {scs_token(c): c for c in d["cities"] if scs_token(c)}
     firms = {scs_token(f): f for f in d["companies"] if scs_token(f)}
-    files = [(p.stem + p.suffix, p.read_bytes()) for p in (out / "map").rglob("*")
-             if p.suffix.lower() in (".base", ".aux")]
     with RAM_SECTORS_LOCK:
-        files.extend(RAM_SECTORS)
+        files = [(p.stem + p.suffix, p.read_bytes()) for p in (out / "map").rglob("*")
+                 if p.suffix.lower() in (".base", ".aux")
+                 and f"{p.parent.name}/{p.name}".lower() not in RAM_SECTORS]
+        files.extend(RAM_SECTORS.values())
     if not cities or not firms or not files:
         return {}
     pattern = trie_regex(cities)  # alle Stadt-Token sind 8 Byte lang
@@ -779,11 +787,17 @@ def summary(rows):
 def download_bytes(url, timeout, headers=None):
     """HTTPS-Download mit Zertifikatsprüfung; unter Windows über curl.exe (Windows-Zertifikate)."""
     if os.name == "nt" and shutil.which("curl.exe"):
-        cmd = ["curl.exe", "-sSLf", "--proto", "=https", "--proto-redir", "=https", "--max-time", str(timeout)]
+        cmd = ["curl.exe", "-sSLf", "--proto", "=https", "--proto-redir", "=https"]
+        short = timeout <= 15  # Kartenkacheln
+        if short:
+            cmd += ["--max-time", str(timeout)]
+        else:  # Update: abbrechen nur, wenn 30 s lang fast nichts fließt
+            cmd += ["--connect-timeout", "20", "--speed-time", "30", "--speed-limit", "1024",
+                    "--retry", "3", "--retry-delay", "2"]
         for k, v in (headers or {}).items():
             cmd += ["-H", f"{k}: {v}"]
         cmd.append(url)
-        r = hidden(cmd, timeout + 5)
+        r = hidden(cmd, timeout + 5 if short else None)
         if r.returncode != 0:
             log("curl: " + r.stdout[-300:].decode("utf-8", "replace"))
             raise RuntimeError(f"Download fehlgeschlagen (curl {r.returncode})")
@@ -802,7 +816,9 @@ def fetch(url, token):
 
 def check_update(cfg):
     """Liest version.json: (info, sha256, Update oder stiller Fix vorhanden)."""
-    info = json.loads(fetch(cfg["update_url"], cfg.get("token")).decode("utf-8-sig"))
+    url = cfg["update_url"]
+    url += f"{'&' if '?' in url else '?'}t={int(time.time())}"  # keine veraltete version.json aus dem Cache
+    info = json.loads(fetch(url, cfg.get("token")).decode("utf-8-sig"))
     num = lambda v: [int(x) for x in v.split(".")]
     sha = info.get("sha256", "").lower()
     known = cfg.get("installed_sha256", "").lower() or sha  # erster Abgleich: nur merken
@@ -958,6 +974,7 @@ def parse_telemetry(b):
 
 WEB_PAGE = """<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TruckDispo Karte</title><style>html,body,#m{margin:0;height:100%;font:15px sans-serif;background:#aad3df;color:#111}canvas{touch-action:none}
+.dunkel{filter:invert(1) hue-rotate(180deg) brightness(.95)}
 .b{position:fixed;z-index:1000;background:#fff;border-radius:8px;padding:8px}#t{right:8px;top:8px}
 #i{left:8px;right:8px;bottom:20px;white-space:pre-line;max-height:32vh;overflow:auto}</style>
 <div id="m"></div><div class="b" id="t"><label><input type="checkbox" id="o">Nur grüne/blaue Ziele</label> <button id="f">Gesamtkarte</button>
@@ -969,8 +986,8 @@ function show(){const q=d.cities[sel];$('i').textContent=(q?q.n+'\\n'+(q.firms.j
 +(d.tour.length?'\\nTour: '+d.tour.map(k=>d.cities[k].n).join(' > '):'')+(d.fuel?'\\n'+d.fuel:'')}
 function pick(k){sel=k;view.draw();show()}
 function leaf(){const map=L.map('m',{zoomControl:false,maxBoundsViscosity:1}).setView([50,10],4),layer=L.layerGroup().addTo(map);let tiles,fitZoom=4;
-const base=()=>{if(tiles)tiles.remove();tiles=L.tileLayer('https://{s}.basemaps.cartocdn.com/'+($('k').checked?'dark_all':'rastertiles/voyager')+'/{z}/{x}/{y}.png',
-{subdomains:'abcd',attribution:'&copy; OpenStreetMap &copy; CARTO'}).addTo(map)};$('k').onchange=base;base();
+const base=()=>{if(tiles)tiles.remove();tiles=L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+{subdomains:'abc',className:$('k').checked?'dunkel':'',attribution:'&copy; OpenStreetMap-Mitwirkende'}).addTo(map)};$('k').onchange=base;base();
 const v={fit(){const a=keys().map(k=>d.cities[k].ll);if(a.length){const b=L.latLngBounds(a),padLat=Math.max(.02,(b.getNorth()-b.getSouth())*.05),padLon=Math.max(.02,(b.getEast()-b.getWest())*.05),bounds=L.latLngBounds([b.getSouth()-padLat,b.getWest()-padLon],[b.getNorth()+padLat,b.getEast()+padLon]);map.setMinZoom(0);map.setMaxBounds(bounds);map.fitBounds(b,{padding:[map.getSize().x*.03,map.getSize().y*.03]});fitZoom=map.getZoom();map.setMinZoom(fitZoom);map.setMaxBounds(bounds)}},
 center(){if(d.truck)map.setView(d.truck.ll,Math.max(map.getZoom(),fitZoom))},
 draw(){layer.clearLayers();const zoom=map.getZoom(),near=zoom>=fitZoom+2,used=[];
@@ -1148,13 +1165,13 @@ class MapMixin:
 
     def fetch_tile(self, key):
         zoom, x, y = key
-        path, data = APP / "tiles" / f"{zoom}_{x}_{y}.png", None
+        path, data = APP / "tiles_osm" / f"{zoom}_{x}_{y}.png", None
         try:
             if path.is_file():
                 data = path.read_bytes()
             else:
-                url = f"https://basemaps.cartocdn.com/rastertiles/voyager/{zoom}/{x}/{y}.png"
-                data = download_bytes(url, 8, {"User-Agent": "TruckDispo/1.0"})
+                url = f"https://tile.openstreetmap.org/{zoom}/{x}/{y}.png"
+                data = download_bytes(url, 8, {"User-Agent": "TruckDispo/6.0 (https://github.com/wolf5512/TruckListen)"})
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
@@ -1228,7 +1245,7 @@ class MapMixin:
             a = math.radians(self.truck["heading"])
             tip = lambda turn, size: (x + math.sin(a + turn) * size, y - math.cos(a + turn) * size)
             c.create_polygon(*tip(0, 14), *tip(2.5, 11), *tip(-2.5, 11), fill="#d00000", outline="white", width=2)
-        text = c.create_text(w - 4, h - 4, anchor="se", text="© OpenStreetMap-Mitwirkende © CARTO", font=("Segoe UI", 8))
+        text = c.create_text(w - 4, h - 4, anchor="se", text="© OpenStreetMap-Mitwirkende", font=("Segoe UI", 8))
         c.tag_lower(c.create_rectangle(c.bbox(text), fill="white", outline=""), text)
 
     def map_side(self):
@@ -1786,12 +1803,18 @@ class App(MapMixin, tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def offer_update(self):
+        if getattr(self, "update_started", False) or getattr(self, "asking", False):
+            return  # Update läuft schon oder die Frage ist bereits offen
         if self.busy:  # erst den laufenden Vorgang abwarten
             self.after(3000, self.offer_update)
-        elif messagebox.askyesno("TruckDispo Update",
-                                 "Eine neue Version oder ein Fix ist verfügbar. Jetzt automatisch installieren?",
-                                 parent=self):
-            self.job(update)
+        else:
+            self.asking = True
+            try:
+                if messagebox.askyesno("TruckDispo Update", "Eine neue Version oder ein Fix ist verfügbar. "
+                                       "Jetzt automatisch installieren?", parent=self):
+                    self.job(update)
+            finally:
+                self.asking = False
 
     def game_cfg(self):
         """Einstellungen mit dem Ordner des gewählten Spiels."""
@@ -1834,6 +1857,8 @@ class App(MapMixin, tk.Tk):
         if self.busy:
             messagebox.showinfo("TruckDispo", "Es läuft bereits ein Vorgang, bitte warten.")
             return
+        if func is update:
+            self.update_started = True
         self.busy = True
         self.check.state(["disabled"])
         self.progress.start(12)
@@ -2000,7 +2025,7 @@ class App(MapMixin, tk.Tk):
 
             ttk.Button(f, text="Standard-Tasten wiederherstellen", command=reset).pack(anchor="w")
             ttk.Button(f, text="Log öffnen", command=self.open_log).pack(anchor="w", pady=10)
-            ttk.Label(f, wraplength=460, justify="left", text="Karte: © OpenStreetMap-Mitwirkende © CARTO; "
+            ttk.Label(f, wraplength=460, justify="left", text="Karte: © OpenStreetMap-Mitwirkende; "
                       "Tablet: Leaflet 1.9.4 (BSD-2-Clause). Live-GPS: scs-telemetry 1.12.1, RenCloud, "
                       "MIT-Lizenz, Copyright (c) 2014 Hans (Lizenztext liegt im Programmordner).").pack(anchor="w", pady=4)
             ttk.Label(f, text=f"TruckDispo {VERSION}\n© 2026 {AUTHOR}").pack(anchor="w")
