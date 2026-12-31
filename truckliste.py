@@ -8,6 +8,11 @@ from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 import tkinter.font as tkfont
 
+try:  # In-Game-Overlay liegt in overlay.py neben dieser Datei
+    import overlay
+except Exception:
+    overlay = None
+
 # Windows-DPI-Awareness aktivieren, bevor Tk-Fenster erzeugt werden.
 if os.name == "nt":
     try:
@@ -15,7 +20,8 @@ if os.name == "nt":
     except Exception:
         pass
 
-VERSION = "6.1.9"
+VERSION = "6.2.1"
+DATA_FORMAT = 2  # 2 = Fährdaten mit Wasser-km; altes Format wird beim nächsten Prüfen neu gelesen
 APP = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "TruckListen"
 DATA, CONFIG, LOG = APP / "daten.json", APP / "config.json", APP / "truckliste.log"
 GAMES = {
@@ -100,6 +106,8 @@ def quick_check(cfg):
     if not game_executable(game, SPIEL["code"]).is_file():
         raise RuntimeError(SPIEL["label"] + " nicht gefunden - bitte den passenden Spielordner unter „Einstellungen“ wählen.")
     data = load(DATA, {})
+    if data.get("fmt") != DATA_FORMAT:  # altes Format: Fährdaten (Wasser-km) neu einlesen
+        return None
     if "pos" not in data:  # Städte-Positionen für die Live-Erkennung einmalig nachlesen
         return None
     old = data.get("stand")
@@ -522,6 +530,10 @@ def parse_text(d, out, path, text):
                 d["ports"][parts[-1]] = field(body, "ferry_name") or parts[-1]
             elif len(parts) >= 3:
                 d["links"].append(parts[-2:])
+                if kind == "ferry_connection":  # Wasser-km der Überfahrt, Schlüssel Start|Ziel
+                    km = re.search(r"\bdistance\s*:\s*([\d.]+)", body)
+                    if km:
+                        d.setdefault("ferry_km", {})[f"{parts[-2]}|{parts[-1]}"] = int(float(km.group(1)))
         rel = [s.lower() for s in path.relative_to(out / "def").parts]
         if len(rel) == 4 and rel[0] == "company" and rel[2] in ("editor", "in", "out"):
             c = d["companies"].setdefault(rel[1], {"cities": [], "in": [], "out": []})
@@ -680,6 +692,7 @@ def refresh(cfg, status):
         d["stand"] = fingerprint(cfg["game"])
         d["mods"] = mod_stand(cfg["game"])
         d["game_code"] = SPIEL["code"]
+        d["fmt"] = DATA_FORMAT
         save(DATA, d)
         msg = (f"Fertig: {counts['cities']} Städte, {counts['companies']} Firmen, {counts['cargo']} Ladungen, "
                f"{counts['ports']} Häfen, {counts['links']} Verbindungen, {counts['depots']} Depots auf der Karte.")
@@ -752,20 +765,92 @@ def dekey(text):
     text = text.lower().replace("ß", "ss").replace("ø", "o").replace("ł", "l").replace("æ", "ae")
     return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
 
-def port_rows(d):
-    """Eine Zeile pro Verbindung: (Start-ID, Ziel-ID, Startort, Zielort, Art, Richtung)."""
-    links = {tuple(x) for x in d.get("links", [])}
-    name = lambda k: clean_name(k, d["ports"].get(k, k))
-    return sorted(((a, b, name(a), name(b), kind_of(name(a), name(b)),
-                    "Hin & Zurück" if (b, a) in links else "Einbahn")
-                   for a, b in links), key=lambda r: (dekey(r[2]), dekey(r[3])))
-
 def port_city(d, port):
     """Nur eindeutige Treffer (gleiche ID oder gleicher Name), sonst None."""
     if port in d["cities"]:
         return port
     name = clean_name(port, d["ports"].get(port, port)).lower()
     return next((k for k, n in d["cities"].items() if clean_name(k, n).lower() == name), None)
+
+def _gdist(d, a, b):
+    """Luftlinie zwischen zwei Städten in km (gleicher Maßstab wie bei den Nachbarorten), None ohne Position."""
+    pos = d.get("pos", {})
+    if a not in pos or b not in pos:
+        return None
+    return math.hypot(pos[a][0] - pos[b][0], pos[a][1] - pos[b][1]) * 4
+
+_FERRY_INDEX = {"data": None, "adj": {}}
+
+def ferry_index(d):
+    """Überfahrten je Stadt: {Start: [(Zielstadt, Starthafen-ID, Zielhafen-ID)]}; einmal aufgebaut."""
+    if _FERRY_INDEX["data"] is not d:
+        adj = {}
+        for a, b in d.get("links", []):
+            ca, cb = port_city(d, a), port_city(d, b)
+            if ca and cb and ca != cb:
+                adj.setdefault(ca, set()).add((cb, a, b))
+        _FERRY_INDEX.update(data=d, adj={k: sorted(v) for k, v in adj.items()})
+    return _FERRY_INDEX["adj"]
+
+# Reine Inseln ohne Landweg: Start oder Ziel dort macht eine Fähre zur Pflicht (Namen klein geschrieben)
+ISLAND_CITIES = {"london", "manchester", "birmingham", "liverpool", "leeds", "bristol", "edinburgh", "glasgow",
+                 "newcastle", "dublin", "cork", "belfast", "galway", "cagliari", "sassari", "olbia", "ajaccio",
+                 "bastia", "palermo", "catania", "messina", "syracuse", "visby", "palma", "ibiza", "mahon"}
+
+def is_island(d, city):
+    if not city:
+        return False
+    name = clean_name(city, d.get("cities", {}).get(city, city)).lower()
+    return city.lower() in ISLAND_CITIES or name in ISLAND_CITIES
+
+def ferry_options(d, src, dst, live_city=None):
+    """Fähren für die Route, rein aus GPS-Positionen und Fährverbindungen.
+    'aktiv': Pflicht (Live-Standort am Hafen mit Verkürzung, oder Start/Ziel auf einer Insel).
+    'optional': Land oder Wasser möglich (Hafen im Umkreis von Start oder Live-Standort, der näher ans Ziel führt).
+    Ergebnis: [(Wasser-km oder None, Starthafen, Zielhafen, Modus)], aktive zuerst, dann kürzeste Überfahrt."""
+    if not dst or not d.get("links"):
+        return []
+    adj = ferry_index(d)
+    km, ports = d.get("ferry_km", {}), d.get("ports", {})
+    island = is_island(d, dst) or (src != dst and is_island(d, src))
+    auto_mode = "aktiv" if island else "optional"
+    found = {}
+
+    def take(a, b, mode):
+        if found.get((a, b)) != "aktiv":
+            found[(a, b)] = mode
+
+    if live_city and live_city != dst:  # 1: am Hafen, Überfahrt bringt deutlich näher ans Ziel -> aktiv
+        here = _gdist(d, live_city, dst)
+        for cb, a, b in adj.get(live_city, []):
+            there = _gdist(d, cb, dst)
+            if here and there is not None and there < 0.8 * here:
+                take(a, b, "aktiv")
+    if not found and src and src != dst:  # 2: direkte Überfahrt zwischen Start und Ziel
+        for cb, a, b in adj.get(src, []):
+            if cb == dst:
+                take(a, b, auto_mode)
+    if not found:  # 3: Häfen im Umkreis von Start oder Live-Standort, die deutlich näher ans Ziel führen
+        for origin in dict.fromkeys(c for c in (src, live_city) if c and c != dst):
+            base = _gdist(d, origin, dst)
+            if not base:
+                continue
+            radius = max(60.0, 0.25 * base)
+            for start, links in adj.items():
+                gap = _gdist(d, origin, start)
+                if gap is None or gap > radius:
+                    continue
+                for cb, a, b in links:
+                    there = _gdist(d, cb, dst)
+                    if there is not None and there < 0.75 * base:
+                        take(a, b, auto_mode)
+            if found:
+                break
+    rows = [(dist, clean_name(a, ports.get(a, a)), clean_name(b, ports.get(b, b)), mode)
+            for ((a, b), mode), dist in ((item, km.get(f"{item[0][0]}|{item[0][1]}",
+                                                        km.get(f"{item[0][1]}|{item[0][0]}")))
+                                          for item in found.items())]
+    return sorted(rows, key=lambda r: (r[3] != "aktiv", r[0] is None, r[0] or 0, dekey(r[1])))
 
 MIN_CARGOS, MIN_SHARE = 2, 0.05  # Firmenregel: so viele passende Frachten in out/ und so viel Anteil
 
@@ -897,7 +982,7 @@ def update(cfg, status):
 SIZES = {11: "Normal (11)", 14: "Groß (14)", 17: "Sehr groß (17)"}
 
 KEYS = {"help": ("Hilfe", "<Key-F1>"), "check": ("Jetzt prüfen", "<Key-F5>"),
-        "ports": ("Häfen, Fokus Startort", "<Control-Key-1>"), "town": ("Stadt & Anhänger, Fokus Stadt", "<Control-Key-2>"),
+        "town": ("Stadt & Anhänger, Fokus Stadt", "<Control-Key-2>"),
         "trailer": ("Fokus Mein Anhänger", "<Control-Key-a>"), "speech": ("Sprachausgabe ein/aus", "<Key-F6>")}
 
 def key_text(sequence):
@@ -953,12 +1038,18 @@ def read_telemetry():
             k.UnmapViewOfFile(view)
         k.CloseHandle(handle)
 
+def speed_text(speed):
+    """Tempo wie im Spiel: km/h in ETS2, mph in ATS (der Rohwert kommt in m/s)."""
+    if SPIEL["code"] == "ats":
+        return f"{abs(speed) * 2.23694:.0f} mph"
+    return f"{abs(speed) * 3.6:.0f} km/h"
+
 def parse_telemetry(b):
     if not b[0]:
         return None
     f = lambda o: struct.unpack_from("<f", b, o)[0]
     x, y, z = struct.unpack_from("<ddd", b, 2200)
-    return {"game": struct.unpack_from("<I", b, 52)[0], "capacity": f(704), "speed": f(768), "fuel": f(1000),
+    return {"game": struct.unpack_from("<I", b, 52)[0], "capacity": f(704), "speed": f(948), "fuel": f(1000),
             "range": f(1008), "fuel_ok": 0 <= f(1000) <= f(704) * 1.01 + 1 and f(704) > 0, "warning": f(704) > 0 and 0 < f(1000) <= f(704) and (f(1000) / f(704) < 0.15 or 0 < f(1008) < 150), "x": x, "y": y, "z": z,
             "heading": (1 - struct.unpack_from("<f", b, 2224)[0]) % 1 * 360,  # SDK: Orientierung als float32 nach der Position
             "attached": bool(b[6080]), "body": b[7048:7112].split(b"\0")[0].decode("ascii", "replace"), "job": parse_job(b)}
@@ -1041,7 +1132,17 @@ class TelemetryMixin:
 
     def apply_telemetry(self, t):
         self.truck = t
-        self.tel_trailer = (trailer(t["body"]) if t.get("attached") else None) or "Alle" if t else "Alle"
+        if not t or not t.get("attached"):
+            self.tel_trailer = "Alle"
+        elif trailer(t["body"]):  # Anhänger bleibt gemerkt, solange er angehängt ist
+            self.tel_trailer = trailer(t["body"])
+        self.live_city = None  # nächste Stadt per GPS, auch während eines Auftrags (Fährenerkennung)
+        if t:
+            spots = {c: (p[0] * 4000 - t["x"]) ** 2 + (p[1] * 4000 - t["z"]) ** 2
+                     for c, p in self.data.get("pos", {}).items()}
+            near = min(spots, key=spots.get, default=None)
+            if near and spots[near] < 3000 ** 2:
+                self.live_city = near
         if hasattr(self, "job_tree"):
             self.show_job()
         if not t:
@@ -1052,7 +1153,7 @@ class TelemetryMixin:
             log(f"Telemetrie x={t['x']:.1f} y={t['y']:.1f} z={t['z']:.1f} heading={t['heading']:.1f}")
         warn = "  ⚠ Bitte tanken!" if t["warning"] else ""
         tank = (f"Tank {t['fuel']:.0f} von {t['capacity']:.0f} l, Restreichweite {t['range']:.0f} km, "
-                f"{abs(t['speed']) * 3.6:.0f} km/h{warn}")
+                f"{speed_text(t['speed'])}{warn}")
         tr = trailer(t["body"]) if t["attached"] else None
         if tr != self.last_tel_trailer:
             self.manual_trailer = False
@@ -1077,7 +1178,8 @@ class TelemetryMixin:
                     self.dest.set(dst_label)
                     self.show()
                 body = None if self.trailer.get() == "Alle" else self.trailer.get()
-                self.speak(f"Neuer Auftrag von {src} nach {dst}. " + self.spoken_city(job["dst"], dst, body))
+                self.speak(f"Neuer Auftrag von {src} nach {dst}. " + self.spoken_city(job["dst"], dst, body)
+                           + self.ferry_speech(job["src"], job["dst"]))
         else:  # ohne Auftrag: nächste Stadt in der Nähe erkennen
             self.fuel_text.set(tank)
             self.last_job_key = None
@@ -1181,6 +1283,10 @@ class App(TelemetryMixin, tk.Tk):
             sizes.add_radiobutton(label=label, value=size, variable=self.fontsize, command=self.change_font)
         menu.add_cascade(label="Schriftgröße", menu=sizes)
         menu.add_checkbutton(label="Ergebnis vorlesen (Sprachausgabe)", variable=self.tts, command=self.toggle_tts)
+        if overlay:
+            self.overlay_on = tk.BooleanVar(value=bool(self.cfg.get("overlay_on", False)))
+            menu.add_checkbutton(label="In-Game-Overlay (F8)", variable=self.overlay_on, command=self.toggle_overlay)
+            menu.add_command(label="Overlay-Einstellungen ...", command=self.overlay_settings)
         self.voice = tk.StringVar(value=self.cfg.get("tts_voice") if self.cfg.get("tts_voice") in VOICES else "female")
         self.speech_id = 0
         voices = tk.Menu(menu, tearoff=0)
@@ -1226,6 +1332,7 @@ class App(TelemetryMixin, tk.Tk):
         self.pages()
         self.apply_font()
         self.fill()
+        self.overlay = overlay.Overlay(self, log) if overlay else None
         self.shortcuts()
         self.after(100, self.poll)
         self.after(1500, self.background_check)
@@ -1236,20 +1343,10 @@ class App(TelemetryMixin, tk.Tk):
             save(CONFIG, self.cfg)
 
     def pages(self):
-        nb = self.nb = ttk.Notebook(self)
-        nb.pack(fill="both", expand=True)
-        harbour, town = ttk.Frame(nb), ttk.Frame(nb)
-        nb.add(harbour, text="Häfen")
-        nb.add(town, text="Stadt & Anhänger")
+        town = ttk.Frame(self)
+        town.pack(fill="both", expand=True)
         self.telemetry_bar(town)
         self.game_menu.entryconfigure(self.live_entry, variable=self.live, command=self.toggle_live)
-        top = ttk.Frame(harbour, padding=6)
-        top.pack(fill="x")
-        ttk.Label(top, text="Ich fahre von").pack(side="left", padx=4)
-        self.start = ttk.Combobox(top, state="readonly", width=30)
-        self.start.pack(side="left")
-        self.livesearch(self.start, self.user_ports)
-        self.ports = self.table(harbour, (("Startort", 320), ("Zielort", 320), ("Art", 260), ("Richtung", 160)))
         columns = ttk.Frame(town, padding=6)
         columns.pack(fill="both", expand=True)
         columns.columnconfigure(0, weight=1, uniform="half")
@@ -1300,6 +1397,10 @@ class App(TelemetryMixin, tk.Tk):
                                  ("Grau", "#dddddd", "black")):
             for tree in (self.tree, self.job_tree):
                 tree.tag_configure(tag, background=color, foreground=text, font=("Segoe UI", self.fontsize.get(), "bold"))
+        self.job_tree.tag_configure("Fähre", background="#1d5fb8", foreground="white",
+                                    font=("Segoe UI", self.fontsize.get(), "bold"))
+        self.job_tree.tag_configure("Option", background="#eef3fb", foreground="#4a6284",
+                                    font=("Segoe UI", self.fontsize.get()))
 
     def signal(self, color, mark="✔"):
         if color == "Grün":
@@ -1444,6 +1545,8 @@ class App(TelemetryMixin, tk.Tk):
             dst_name = clean_name(dst, cities.get(dst, dst or "unbekannt"))
             self.route_label.set(f"Auftrag: {src_name} → {dst_name}")
             for title, city in (("(Startort)", src), ("(Zielort)", dst)):
+                if title == "(Zielort)":  # Fähre zwischen den beiden Stationen
+                    self.insert_ferry(src, dst)
                 self.job_tree.insert("", "end", values=(title, clean_name(city, cities.get(city, city or "?")), ""))
                 if city in cities:
                     self.insert_city_block(city, body, self.job_tree)
@@ -1454,11 +1557,19 @@ class App(TelemetryMixin, tk.Tk):
             if city in cities:
                 self.insert_city_block(city, body, self.job_tree)
 
-    def show_ports(self):
-        self.ports.delete(*self.ports.get_children())
-        for row in port_rows(self.data):
-            if self.start.get() in ("Alle", "", row[2]):
-                self.ports.insert("", "end", values=row[2:])
+    def insert_ferry(self, src, dst):
+        """Fähre für die Route in der 2-Spalten-Ansicht: 'aktiv' als blaue Zeile, sonst eine dezente Option."""
+        options = ferry_options(self.data, src, dst, self.live_city or self.last_city)
+        active = [o for o in options if o[3] == "aktiv"]
+        for km, start, end, _mode in active:
+            dist = f"{km} km über Wasser" if km is not None else "Entfernung unbekannt"
+            self.job_tree.insert("", "end", values=("⛴ FÄHRE", f"Starthafen: {start} → Zielhafen: {end}", dist),
+                                 tags=("Fähre",))
+        if not active and options:
+            km, start, end, _mode = options[0]
+            dist = f"{km} km über Wasser" if km is not None else "Entfernung unbekannt"
+            self.job_tree.insert("", "end", values=("⛴ MÖGLICH", f"Optional: Starthafen {start} → Zielhafen {end}", dist),
+                                 tags=("Option",))
 
     def fill(self):
         d = self.data
@@ -1477,9 +1588,6 @@ class App(TelemetryMixin, tk.Tk):
         self.trailer["values"] = ["Alle", *sorted({trailer(b) for c in d.get("cargo", {}).values() for b in c["bodies"]} - {None}, key=dekey)]
         saved = self.cfg.get(SPIEL["trailer"])
         self.trailer.set(saved if saved in self.trailer["values"] else "Alle")
-        self.start["values"] = ["Alle", *sorted({r[2] for r in port_rows(d)}, key=dekey)]
-        self.start.set("Alle")
-        self.show_ports()
         self.show()
 
     def change_channel(self):
@@ -1567,9 +1675,9 @@ class App(TelemetryMixin, tk.Tk):
         self.title(f"TruckDispo {VERSION} – {SPIEL['label']}")
         self.data = self.data_cache.get(code) or load(DATA, {})  # zuvor geladene Daten aus dem Speicher
         self.city_ids = {}
-        for tree in (self.ports, self.tree, self.job_tree):
+        for tree in (self.tree, self.job_tree):
             tree.delete(*tree.get_children())
-        for box in (self.start, self.target, self.dest, self.trailer):
+        for box in (self.target, self.dest, self.trailer):
             box["values"] = ()
             box.set("")
         self.info.set("")
@@ -1799,7 +1907,7 @@ class App(TelemetryMixin, tk.Tk):
         style.configure("Treeview", font=("Segoe UI", size, "bold"), rowheight=int(size * 2.7))
         for menu in (*self.menus, self.game_menu, self.channel_menu):
             menu.configure(font=("Segoe UI", size))
-        for box in (self.start, self.target, self.dest, self.trailer, self.single_search):
+        for box in (self.target, self.dest, self.trailer, self.single_search):
             box.configure(font=("Segoe UI", size))
         self.apply_colors()
 
@@ -1813,7 +1921,7 @@ class App(TelemetryMixin, tk.Tk):
         save(CONFIG, self.cfg)
         if not self.tts.get():
             return self.stop_speaking()
-        self.announce(self.nb.index("current"))
+        self.announce()
 
     def change_voice(self):
         self.cfg["tts_voice"] = self.voice.get()
@@ -1833,11 +1941,12 @@ class App(TelemetryMixin, tk.Tk):
             except OSError:
                 pass
 
-    def speak(self, text):
+    def speak(self, text, force=False):
+        """Natürliche Stimme im Hintergrund laden; klappt das nicht, liest Windows.
+        force=True spricht auch bei ausgeschalteter Vorlesefunktion (Overlay-Erinnerungen)."""
         text = speech_clean(text)
-        """Natürliche Stimme im Hintergrund laden; klappt das nicht, liest Windows."""
         self.stop_speaking()
-        if not self.tts.get() or os.name != "nt":
+        if not (self.tts.get() or force) or os.name != "nt":
             return
         number, voice = self.speech_id, VOICES[self.voice.get()][1]
         text = text[:1500]
@@ -1848,15 +1957,15 @@ class App(TelemetryMixin, tk.Tk):
                 import asyncio, edge_tts
                 APP.mkdir(parents=True, exist_ok=True)
                 asyncio.run(asyncio.wait_for(edge_tts.Communicate(text, voice, rate="-5%").save(str(path)), 8))
-                self.q.put(("speech", (number, path, text)))
+                self.q.put(("speech", (number, path, text, force)))
             except Exception as e:
                 log(f"Online-Stimme nicht verfügbar: {e!r}")
-                self.q.put(("speech", (number, None, text)))
+                self.q.put(("speech", (number, None, text, force)))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def play(self, number, path, text):
-        if number != self.speech_id or not self.tts.get():
+    def play(self, number, path, text, force=False):
+        if number != self.speech_id or not (self.tts.get() or force):
             if path:
                 path.unlink(missing_ok=True)
             return
@@ -1871,7 +1980,7 @@ class App(TelemetryMixin, tk.Tk):
                   "$de = @($s.GetInstalledVoices() | ForEach-Object VoiceInfo | Where-Object { $_.Culture.Name -like 'de*' }); "
                   "$v = $de | Where-Object { $_.Gender -eq $env:TL_GENDER } | Select-Object -First 1; "
                   "if ($v) { $s.SelectVoice($v.Name) } else { "
-                  "if ($de) { $s.SelectVoice($de[0].Name) }; $s.Speak('Diese Stimme ist ohne Internet nicht installiert.') }; "
+                  "if ($de) { $s.SelectVoice($de[0].Name) }; $s.Speak('Diese Stimme ist auf diesem Computer nicht installiert.') }; "
                   "$s.Speak($env:TL_TEXT)")
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -1894,7 +2003,7 @@ class App(TelemetryMixin, tk.Tk):
             if near and near[0][1]:
                 other, found, _km = near[0]
                 ort = clean_name(other, self.data["cities"].get(other, other))
-                return f"In {label} gibt es keine passende Firma. Ganz nah liegt {ort} mit {found[0][1]}. "
+                return f"In {label} gibt es keine passende Firma. Am nächsten liegt {ort}, dort gibt es Ladung bei {found[0][1]}. "
             return f"In {label} gibt es keine passende Firma. "
         if len(greens) == 1:
             return f"In {label} gibt es eine passende Firma: {greens[0][1]}. "
@@ -1907,44 +2016,108 @@ class App(TelemetryMixin, tk.Tk):
         city = self.city_ids.get(label)
         return self.spoken_city(city, label, body) if city else ""
 
-    def announce(self, tab):
-        """Liest die Schnellsuche oder unabhängig davon den Live-Auftrag vor."""
-        if tab == 0:
-            rows = [self.ports.item(i)["values"] for i in self.ports.get_children()]
-            start = self.start.get() or "Alle"
-            if start == "Alle":
-                n = len(rows)
-                text = "keine Verbindungen. " if n == 0 else "eine Verbindung. " if n == 1 else f"{n} Verbindungen. "
-            else:
-                ziele = [str(r[1]) for r in rows[:10]]
-                text = f"Von {start} geht es nach {', '.join(ziele)}." if ziele else f"Von {start} gibt es keine Verbindung."
+    def announce(self):
+        """Liest den Live-Auftrag oder die Schnellsuche vor, zum Schluss den Anhänger."""
+        body = None if self.trailer.get() in ("", "Alle") else self.trailer.get()
+        searched = self.single_search.get().strip()
+        if searched in self.city_ids:
+            text = self.city_speech(searched, body)
         else:
-            body = None if self.trailer.get() in ("", "Alle") else self.trailer.get()
-            searched = self.single_search.get().strip()
-            if searched in self.city_ids:
-                text = self.city_speech(searched, body)
+            job = self.truck.get("job") if self.truck else None
+            if job:
+                cities = self.data.get("cities", {})
+                src, dst = job.get("src"), job.get("dst")
+                a = clean_name(src, cities.get(src, src or "unbekannt"))
+                b = clean_name(dst, cities.get(dst, dst or "unbekannt"))
+                text = f"Dein aktueller Auftrag führt von {a} nach {b}. "
+                if dst in cities:
+                    text += self.spoken_city(dst, b, body)
+                text += self.ferry_speech(src, dst)
+            elif self.last_city and self.truck:
+                city = self.last_city
+                label = clean_name(city, self.data.get("cities", {}).get(city, city))
+                text = f"Dein aktueller Standort ist {label}. " + self.spoken_city(city, label, body)
             else:
-                job = self.truck.get("job") if self.truck else None
-                if job:
-                    cities = self.data.get("cities", {})
-                    src, dst = job.get("src"), job.get("dst")
-                    a = clean_name(src, cities.get(src, src or "unbekannt"))
-                    b = clean_name(dst, cities.get(dst, dst or "unbekannt"))
-                    text = f"Dein aktueller Auftrag führt von {a} nach {b}. "
-                    if dst in cities:
-                        text += self.spoken_city(dst, b, body)
-                elif self.last_city and self.truck:
-                    city = self.last_city
-                    label = clean_name(city, self.data.get("cities", {}).get(city, city))
-                    text = f"Dein aktueller Standort ist {label}. " + self.spoken_city(city, label, body)
-                else:
-                    text = "Der aktuelle Standort ist noch nicht bekannt. "
-            text += "Für alle Anhänger." if body is None else f"Dein Anhänger ist {body}."
+                text = "Der aktuelle Standort ist noch nicht bekannt. "
+        text += "Für alle Anhänger." if body is None else f"Für deinen Anhänger: {body}."
         self.speak(text)
+
+    def ferry_speech(self, src, dst):
+        """Ansage zur Fähre: Pflicht bzw. Live-Hafen klar nennen, sonst als Möglichkeit erwähnen."""
+        live = self.live_city or self.last_city
+        options = ferry_options(self.data, src, dst, live)
+        if not options:
+            return ""
+        _km, start, end, mode = options[0]
+        if mode != "aktiv":
+            return f"Optional wäre auch eine Fähre möglich, zum Beispiel von {start} nach {end}. "
+        here = clean_name(live, self.data.get("cities", {}).get(live, live)) if live else ""
+        if here and here.lower() in start.lower():
+            return f"Du bist am Hafen {start}. Mit der Fähre nach {end} kommst du dem Ziel ein Stück näher. "
+        return f"Dafür ist eine Fähre nötig, von {start} nach {end}. "
+
+    def overlay_data(self):
+        """Werte für das In-Game-Overlay, nur Lesen: Auftrag, Ampel, Tank, Tempo."""
+        cities = self.data.get("cities", {})
+        body = None if self.tel_trailer == "Alle" else self.tel_trailer
+        job = self.truck.get("job") if self.truck else None
+        out = {"title": "Kein Auftrag", "light": None, "light_text": "Kein Ziel gewählt",
+               "fuel": "Warte auf das Spiel" if self.live.get() else "Telemetrie aus", "warn": False}
+        target = None
+        if job and job.get("dst") in cities:
+            target = job["dst"]
+            src = clean_name(job.get("src"), cities.get(job.get("src"), job.get("src") or "?"))
+            out["title"] = f"{src} → {clean_name(target, cities[target])}"
+        else:
+            name = self.single_search.get().strip()
+            target = getattr(self, "city_ids", {}).get(name)
+            if target:
+                out["title"] = f"Schnellsuche: {name}"
+        if target and self.data.get("depots"):
+            out.update(self._overlay_light(target, body))
+        if self.truck:
+            t = self.truck
+            out["fuel"] = f"⛽ {t['fuel']:.0f} von {t['capacity']:.0f} l · {t['range']:.0f} km · {speed_text(t['speed'])}"
+            out["warn"] = bool(t["warning"])
+        return out
+
+    def _overlay_light(self, city, body):
+        """Ampel zur Zielstadt; Ergebnis wird gemerkt, bis sich Auswahl, Anhänger oder Daten ändern."""
+        key = (city, body, self.no_adr.get(), id(self.data))
+        if getattr(self, "_light_key", None) != key:
+            self._light_key, self._light_val = key, self._light_rows(city, body)
+        return self._light_val
+
+    def _light_rows(self, city, body):
+        cities = self.data.get("cities", {})
+        rows = port_loads(self.data, city, body, self.no_adr.get())
+        if light(rows) == "Grün":
+            firms = [r[1] for r in rows if r[0] == "Grün"]
+            more = f" (+{len(firms) - 3})" if len(firms) > 3 else ""
+            return {"light": "Grün", "light_text": "GRÜN · " + ", ".join(firms[:3]) + more}
+        near = neighbors(self.data, city, body, limit=1, no_adr=self.no_adr.get()) or []
+        if near and near[0][1]:
+            other = near[0][0]
+            name = clean_name(other, cities.get(other, other))
+            return {"light": "Rot", "light_text": f"ROT · 1. Ganz nah: {name.upper()}"}
+        return {"light": "Rot", "light_text": "ROT · keine Ausweichorte bekannt"}
+
+    def save_cfg(self):
+        save(CONFIG, self.cfg)
+
+    def toggle_overlay(self):
+        overlay_obj = getattr(self, "overlay", None)
+        if overlay_obj:
+            overlay_obj.set_visible(self.overlay_on.get())
+
+    def overlay_settings(self):
+        overlay_obj = getattr(self, "overlay", None)
+        if overlay_obj:
+            overlay_obj.open_settings()
 
     def user_show(self):
         self.show()
-        self.announce(1)
+        self.announce()
 
     def user_pick(self):
         """Eigene Auswahl in Startort oder Zielort: die Live-Anzeige bleibt stehen, bis 📍 gedrückt wird."""
@@ -1959,10 +2132,6 @@ class App(TelemetryMixin, tk.Tk):
             self.apply_telemetry(self.truck)
         self.show()
 
-    def user_ports(self):
-        self.show_ports()
-        self.announce(0)
-
     def shortcuts(self):
         saved = self.cfg.get("keys", {})
         self.keys = {a: saved.get(a, default) for a, (_, default) in KEYS.items()}
@@ -1973,8 +2142,7 @@ class App(TelemetryMixin, tk.Tk):
             self.status.set(f"Bereit. ({key_text(self.keys['help'])} = Tastatur-Hilfe)")
 
     def bind_keys(self):
-        def focus(tab, box):
-            self.nb.select(tab)
+        def focus(box):
             box.focus_set()
             box.selection_range(0, "end")
 
@@ -1983,8 +2151,8 @@ class App(TelemetryMixin, tk.Tk):
             self.toggle_tts()
 
         actions = {"help": lambda: self.settings(2), "check": lambda: self.job(refresh), "speech": speech,
-                   "ports": lambda: focus(0, self.start), "town": lambda: focus(1, self.single_search),
-                   "trailer": lambda: focus(1, self.trailer)}
+                   "town": lambda: focus(self.single_search),
+                   "trailer": lambda: focus(self.trailer)}
         for sequence in self.bound:
             self.unbind_all(sequence)
         self.bound = []
@@ -2027,7 +2195,7 @@ if __name__ == "__main__":
         code = cfg_basis.get("spiel", "ets2")
         select_game(code)
         data = load(DATA, {})
-        if not data.get("depots") or not data.get("stand") or data.get("game_code") != code:
+        if not data.get("depots") or not data.get("stand") or data.get("game_code") != code or data.get("fmt") != DATA_FORMAT:
             print("Liste ist unvollständig - lese die Spieldaten jetzt ein (einige Minuten) ...")
             game = cfg_basis.get(SPIEL["game"], "")
             if not game_executable(game, code).is_file():
