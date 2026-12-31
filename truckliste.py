@@ -15,7 +15,7 @@ if os.name == "nt":
     except Exception:
         pass
 
-VERSION = "6.1.8"
+VERSION = "6.1.9"
 APP = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "TruckListen"
 DATA, CONFIG, LOG = APP / "daten.json", APP / "config.json", APP / "truckliste.log"
 GAMES = {
@@ -1130,6 +1130,8 @@ class App(TelemetryMixin, tk.Tk):
         style.configure("Treeview", font=("Segoe UI", 11, "bold"), rowheight=30)
         self.title("TruckDispo " + VERSION)
         self.geometry("1100x650")
+        self.resizable(True, True)
+        self.minsize(820, 520)
         self.cfg = {"game": GAME, "extractor": "",
                     "update_url": UPDATE_URL, "updater_aktiv": True, "token": "", **load(CONFIG, {})}
         self.cfg["update_url"] = channel_url(self.cfg.get("kanal"))  # fest je Update-Kanal
@@ -1139,6 +1141,8 @@ class App(TelemetryMixin, tk.Tk):
         self.cfg.setdefault("voice_vol", 100)
         self.update_idletasks()
         self.restore_geometry()
+        if self.cfg.get("win_zoomed") and os.name == "nt":
+            self.state("zoomed")
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         select_game(self.cfg.get("spiel", "ets2"))
         self.title(f"TruckDispo {VERSION} – {SPIEL['label']}")
@@ -2007,6 +2011,7 @@ class App(TelemetryMixin, tk.Tk):
     def destroy(self):
         try:
             self.cfg["win_geometry"] = self.geometry()
+            self.cfg["win_zoomed"] = self.state() == "zoomed"
             save(CONFIG, self.cfg)
         except Exception as e:
             log(f"Fensterposition nicht gespeichert: {e}")
