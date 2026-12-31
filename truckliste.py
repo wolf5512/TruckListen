@@ -1,10 +1,9 @@
 """TruckListen - liest nur offizielle .scs-Dateien aus dem ETS2-Installationsordner."""
-import ctypes, hashlib, json, socket, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, struct, traceback, urllib.request, zipfile, zlib
+import ctypes, hashlib, json, math, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, struct, traceback, urllib.request, zipfile, zlib
 import tkinter as tk
-import base64, math
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import unicodedata
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 import tkinter.font as tkfont
@@ -16,7 +15,7 @@ if os.name == "nt":
     except Exception:
         pass
 
-VERSION = "6.0.0"
+VERSION = "6.1.2"
 APP = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "TruckListen"
 DATA, CONFIG, LOG = APP / "daten.json", APP / "config.json", APP / "truckliste.log"
 GAMES = {
@@ -101,8 +100,10 @@ def quick_check(cfg):
     if not game_executable(game, SPIEL["code"]).is_file():
         raise RuntimeError(SPIEL["label"] + " nicht gefunden - bitte den passenden Spielordner unter „Einstellungen“ wählen.")
     data = load(DATA, {})
+    if "pos" not in data:  # Städte-Positionen für die Live-Erkennung einmalig nachlesen
+        return None
     old = data.get("stand")
-    if not data.get("depots") or not old or not data.get("proj"):  # ohne Kartendaten neu einlesen
+    if not data.get("depots") or not old:  # ohne Kartendaten neu einlesen
         return None
     if not (game / "def.scs").is_file():
         raise RuntimeError(SPIEL["label"] + "-Dateien nicht gefunden - bitte den passenden Spielordner wählen.")
@@ -114,7 +115,13 @@ def quick_check(cfg):
     return "Geprüft: Die Liste passt zu deinem Spiel."
 
 AUTHOR = "Sven Schulz (Sam Robinson)"
-UPDATE_URL = "https://raw.githubusercontent.com/wolf5512/TruckListen/main/version.json"
+CHANNELS = {"main": "Stabil (main)", "vorab-test": "Beta (vorab-test)"}
+
+def channel_url(channel):
+    channel = channel if channel in CHANNELS else "main"
+    return f"https://raw.githubusercontent.com/wolf5512/TruckListen/{channel}/version.json"
+
+UPDATE_URL = channel_url("main")
 
 def documents():
     if os.name == "nt":
@@ -199,7 +206,7 @@ def stamp(cfg):
 RAM_SECTORS = {}
 RAM_PRIORITY, RAM_ORDER = {}, threading.local()  # höhere Paketnummer (Mod) gewinnt
 RAM_SECTORS_LOCK = threading.Lock()
-SECTOR_RE = re.compile(r"^sec[+-]\d{4}[+-]\d{4}\.(?:base|aux)$", re.I)
+SECTOR_RE = re.compile(r"^sec[+-]\d{4}[+-]\d{4}\.base$", re.I)
 
 def keep_sector(name, data):
     if SECTOR_RE.match(Path(name).name):
@@ -327,7 +334,7 @@ def wanted(path, is_dir):
     if top == "def":
         return not rest or rest[0].lower().startswith(WANTED)
     return top == "map" and (is_dir or bool(
-        re.match(r"^sec[+-]\d{4}[+-]\d{4}\.(base|aux)$", path.rsplit("/", 1)[-1].lower())))
+        re.match(r"^sec[+-]\d{4}[+-]\d{4}\.base$", path.rsplit("/", 1)[-1].lower())))
 
 def unpack_hashfs(pack, target):
     """Liest nur die benötigten Dateien aus einem Archiv. Gibt deren Anzahl zurück."""
@@ -467,7 +474,7 @@ def extract(cfg, out, status):
 
 WANTED = ("city", "cargo", "ferry", "company", "map_data")
 
-BLOCK = re.compile(r"\b(city_data|cargo_data|ferry_data|ferry_connection)\s*:\s*([\w.]+)\s*\{([^{}]*)\}")
+BLOCK = re.compile(r"\b(city_data|cargo_data|ferry_data|ferry_connection)\s*:\s*([\w.]+)\s*\{([^{}]{0,4000})\}")
 
 def field(body, key):
     m = re.search(rf'\b{key}\s*:\s*"?([^"\r\n]*)', body)
@@ -477,14 +484,30 @@ def parse(out, status=lambda s: None):
     d = {"cities": {}, "cargo": {}, "ports": {}, "links": [], "companies": {}}
     files = [p for p in (out / "def").rglob("*") if p.suffix.lower() in (".sii", ".sui")
              and p.relative_to(out / "def").parts[0].lower().startswith(WANTED)]
-    for number, path in enumerate(files):
-        if number % 200 == 0:
-            status(f"Werte Spieldateien aus: {number} von {len(files)}")
+    def read_text(path):
         try:
-            text = path.read_text(encoding="utf-8-sig", errors="replace")
+            if path.stat().st_size > 2_000_000:  # riesige Mod-Dateien überspringen
+                log(f"Übersprungen (über 2 MB): {path}")
+                return None
+            return path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError as e:
             log(f"Lesefehler {path}: {e}")
-            continue
+            return None
+
+    workers = min(4, os.cpu_count() or 2)
+    with ThreadPoolExecutor(workers) as pool:
+        for start in range(0, len(files), 400):  # blockweise lesen, damit der Speicher begrenzt bleibt
+            chunk = files[start:start + 400]
+            for offset, text in enumerate(pool.map(read_text, chunk)):
+                number, path = start + offset, chunk[offset]
+                if number % 200 == 0:
+                    status(f"Werte Spieldateien aus: {number} von {len(files)}")
+                if text is None:
+                    continue
+                parse_text(d, out, path, text)
+    return d
+
+def parse_text(d, out, path, text):
         text = re.sub(r"(?m)^\s*(#|//).*$", "", text)
         for kind, ident, body in BLOCK.findall(text):
             parts = ident.split(".")
@@ -510,7 +533,6 @@ def parse(out, status=lambda s: None):
                 key, value = rel[2], (m.group(1) if m else path.stem).split(".")[-1]
             if value not in c[key]:
                 c[key].append(value)
-    return d
 
 TRAILERS = (
     (r"fuel|petrol", "Tankauflieger - Kraftstoff"), (r"chem|acid", "Tankauflieger - Chemie"),
@@ -558,36 +580,50 @@ def node_position(data, uid, sx, sz):
             x, _, z = struct.unpack_from("<iii", data, j + 8)
             x, z = x / 256 / 4000, z / 256 / 4000
             if sx - 0.05 <= x <= sx + 1.05 and sz - 0.05 <= z <= sz + 1.05:  # nur plausibel im Sektor
-                return x - 0.5, z - 0.5
+                return x, z  # absolute Sektor-Einheiten, wie alle übrigen Werte in d["pos"]
         j = data.find(uid, j + 1)
-    return sx, sz
+    return sx + 0.5, sz + 0.5  # Fallback: Mitte des Sektors, gleiche Einheit
 
 def scan_depots(out, d, status):
-    """Firmen-Einträge der Kartensektoren: Stadt (8), Prefab (8), Firma (8)."""
+    """Firmen-Einträge der Kartensektoren: Stadt (8), Prefab (8), Firma (8).
+    Liefert die Depots je Stadt und d["pos"] (Mittelpunkt je Stadt) für die Live-Erkennung."""
     cities = {scs_token(c): c for c in d["cities"] if scs_token(c)}
     firms = {scs_token(f): f for f in d["companies"] if scs_token(f)}
     with RAM_SECTORS_LOCK:
         files = [(p.stem + p.suffix, p.read_bytes()) for p in (out / "map").rglob("*")
-                 if p.suffix.lower() in (".base", ".aux")
-                 and f"{p.parent.name}/{p.name}".lower() not in RAM_SECTORS]
+                 if p.suffix.lower() == ".base" and f"{p.parent.name}/{p.name}".lower() not in RAM_SECTORS]
         files.extend(RAM_SECTORS.values())
+    d["pos"] = {}
     if not cities or not firms or not files:
         return {}
     pattern = trie_regex(cities)  # alle Stadt-Token sind 8 Byte lang
-    found, spots = {}, {}
-    for number, (filename, data) in enumerate(files):
-        if number % 100 == 0:
-            status(f"Prüfe Karten-Depots: {number} von {len(files)}")
+
+    def search_sector(item):
+        filename, data = item
+        hits = []
+        sector = re.match(r"sec([+-]\d{4})([+-]\d{4})", Path(filename).stem)
         for m in pattern.finditer(data):
             i = m.start()
             firm = firms.get(data[i + 16:i + 24])
             if firm and data[i + 8:i + 16] != bytes(8):
-                found.setdefault(cities[m.group()], set()).add(firm)
-                sector = re.match(r"sec([+-]\d{4})([+-]\d{4})", Path(filename).stem)
+                spot = None
                 if sector:
                     spot = node_position(data, data[i + 24:i + 32], int(sector[1]), int(sector[2]))
-                    spots.setdefault(cities[m.group()], []).append(spot)
+                hits.append((cities[m.group()], firm, spot))
+        return hits
+
+    found, spots = {}, {}
+    with ThreadPoolExecutor(min(4, os.cpu_count() or 2)) as pool:
+        for number, hits in enumerate(pool.map(search_sector, files)):
+            status(f"Prüfe Karten-Depots: {number + 1} von {len(files)}")  # jeder Sektor meldet sich
+            for city, firm, spot in hits:
+                found.setdefault(city, set()).add(firm)
+                if spot is not None:
+                    spots.setdefault(city, []).append(spot)
     d["pos"] = {c: [sum(v) / len(v) for v in zip(*p)] for c, p in spots.items()}
+    with RAM_SECTORS_LOCK:  # Kartensektoren sind ausgewertet, RAM wieder freigeben
+        RAM_SECTORS.clear()
+        RAM_PRIORITY.clear()
     return {c: sorted(f) for c, f in found.items()}
 
 def find_game():
@@ -629,7 +665,6 @@ def refresh(cfg, status):
             log("Hinweis: map/ ist leer (für die Listen nicht nötig).")
         status("Werte Spieldateien aus ...")
         d = parse(out, status)
-        d["proj"] = read_projection(out, SPIEL["code"])
         d["depots"] = scan_depots(out, d, status)
         counts = {k: len(v) for k, v in d.items()}
         counts["depots"] = sum(map(len, d["depots"].values()))
@@ -734,9 +769,11 @@ def port_city(d, port):
 
 MIN_CARGOS, MIN_SHARE = 2, 0.05  # Firmenregel: so viele passende Frachten in out/ und so viel Anteil
 
-def matches(d, firm, body):
+def matches(d, firm, body, no_adr=False):
     """{Anhängername: Belege} - nur Anhänger, die beide Schwellen erreichen."""
     out = d["companies"].get(firm, {}).get("out", [])
+    if no_adr:  # Gefahrgut (ADR) herausfiltern
+        out = [x for x in out if not d["cargo"].get(x, {}).get("adr")]
     hits = {}
     for x in out:
         for b in d["cargo"].get(x, {}).get("bodies", []):
@@ -745,30 +782,31 @@ def matches(d, firm, body):
                 hits.setdefault(name, {})[x] = b
     return {n: h for n, h in hits.items() if len(h) >= MIN_CARGOS and len(h) >= MIN_SHARE * len(out)}
 
-def port_loads(d, city, body):
+def port_loads(d, city, body, no_adr=False):
     """Nur Grün oder Rot. Leere Liste = Spieldaten fehlen. body=None bedeutet alle Anhänger."""
     if not d.get("depots"):
         return []
     rows = []
     for firm in d["depots"].get(city, []):
-        hits = matches(d, firm, body)
+        hits = matches(d, firm, body, no_adr)
         if hits:
             proof = sorted({f"{x}: {b}" for h in hits.values() for x, b in h.items()})
             rows.append(("Grün", firm, ", ".join(proof), ", ".join(sorted(hits)), "belegt"))
     note = "keine passende Firma" if d["depots"].get(city) else "keine Firma in dieser Stadt"
     return rows or [("Rot", "-", "-", "-", note)]
 
-def neighbors(d, city, body, limit=3):
-    """Nächste Städte mit Grün; Lage aus den Kartensektoren der Depots."""
+def neighbors(d, city, body, limit=3, no_adr=False):
+    """Nächste Städte mit Grün (mit Entfernung in Spiel-km); Lage aus den Kartensektoren der Depots."""
     pos = d.get("pos", {})
     if city not in pos:
         return None
     x, z = pos[city]
     found = []
     for other in sorted((c for c in pos if c != city), key=lambda c: (pos[c][0] - x) ** 2 + (pos[c][1] - z) ** 2):
-        rows = [r for r in port_loads(d, other, body) if r[0] == "Grün"]
+        rows = [r for r in port_loads(d, other, body, no_adr) if r[0] == "Grün"]
         if rows:
-            found.append((other, rows))
+            km = round(math.hypot(pos[other][0] - x, pos[other][1] - z) * 4)
+            found.append((other, rows, km))
             if len(found) == limit:
                 break
     return found
@@ -821,8 +859,7 @@ def check_update(cfg):
     info = json.loads(fetch(url, cfg.get("token")).decode("utf-8-sig"))
     num = lambda v: [int(x) for x in v.split(".")]
     sha = info.get("sha256", "").lower()
-    known = cfg.get("installed_sha256", "").lower() or sha  # erster Abgleich: nur merken
-    return info, sha, num(info["version"]) > num(VERSION) or bool(sha) and sha != known
+    return info, sha, num(info["version"]) > num(VERSION)  # gleiche Version = nichts tun
 
 def update(cfg, status):
     """version.json: {"version": "...", "download_url": "https://.../TruckListen_Setup.exe", "sha256": "..."}"""
@@ -837,9 +874,12 @@ def update(cfg, status):
     if not available:
         return f"Version {VERSION} ist aktuell."
     status("Lade Update ...")
-    blob = fetch(info.get("download_url") or info["url"], cfg.get("token"))
+    link = info.get("download_url") or info["url"]
+    link += f"{'&' if '?' in link else '?'}t={int(time.time())}"
+    blob = fetch(link, cfg.get("token"))
     if hashlib.sha256(blob).hexdigest() != info["sha256"].lower():
-        raise RuntimeError("SHA-256 stimmt nicht - Update verworfen.")
+        log("SHA-256 stimmt nicht - Update verworfen.")
+        return "Update verworfen: Prüfsumme stimmt nicht (Details im Log)."
     setup = Path(tempfile.gettempdir()) / "TruckListen_Setup_Update.exe"
     setup.write_bytes(blob)
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -891,57 +931,6 @@ def count_text(target, rows):
         return ""
     return f"{n} passende Firm{'a' if n == 1 else 'en'}. "
 
-# ---- Dispo-Karte und WLAN-Tablet-Ansicht ----
-# ---- Projektion (Werte nach truckermudgeon/maps; def/map_data hat Vorrang) ----
-EARTH = 6370997.0
-PROJ = {"ets2": {"sp1": 37.0, "sp2": 65.0, "lat": 50.0, "lon": 15.0, "factor": [-0.000171570875, 0.0001729241463],
-                 "offset": [16660.0, 4150.0]},
-        "ats": {"sp1": 33.0, "sp2": 45.0, "lat": 39.0, "lon": -96.0, "factor": [-0.00017706234, 0.000176689948],
-                "offset": [0.0, 0.0]}}
-
-def read_projection(out, code):
-    proj = dict(PROJ[code])
-    for path in sorted((out / "def").glob("map_data*.si*")):
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
-        for key, rx in (("sp1", r"standard_paral+el_1"), ("sp2", r"standard_paral+el_2"),
-                        ("lat", "center_lat"), ("lon", "center_long")):
-            m = re.search(rx + r"\s*:\s*(-?[\d.]+)", text)
-            if m:
-                proj[key] = float(m[1])
-        for key, rx in (("origin", "map_origin"), ("factor", "map_factor"), ("offset", "map_offset")):
-            m = re.search(rx + r"\s*:\s*\(\s*([-\d.eE]+)\s*,\s*([-\d.eE]+)", text)
-            if m:
-                pair = [float(m[1]), float(m[2])]
-                if key == "origin":
-                    proj["lat"], proj["lon"] = pair
-                elif key != "factor" or max(map(abs, pair)) < 0.01:  # nur Grad je Spieleinheit
-                    proj[key] = pair
-    return proj
-
-def scs_to_latlon(x, z, proj, code):
-    """Spielkoordinaten -> (Breite, Länge) über die inverse Lambert-Kegelprojektion."""
-    standard = code == "ets2" and abs(proj["lat"] - 50) < 1 and abs(proj["lon"] - 15) < 1
-    sx, sz = math.floor(x / 4000), math.floor(z / 4000)
-    x, z = x - proj["offset"][0], z - proj["offset"][1]
-    if standard and -14 <= sz <= -2 and sx <= -8 and (sx, sz) != (-8, -2):  # Großbritannien/Irland
-        x, z = (x - 31100 / 2) * 0.75, (z - 5500 / 2) * 0.75
-    degree = math.pi * EARTH / 180
-    px, py = x * proj["factor"][1] * degree, z * proj["factor"][0] * degree
-    p1, p2, p0 = (math.radians(proj[k]) for k in ("sp1", "sp2", "lat"))
-    t = lambda p: math.tan(math.pi / 4 + p / 2)
-    n = math.log(math.cos(p1) / math.cos(p2)) / math.log(t(p2) / t(p1))
-    f = math.cos(p1) * t(p1) ** n / n
-    r0 = EARTH * f / t(p0) ** n
-    r = math.copysign(math.hypot(px, r0 - py), n)
-    theta = math.atan2(px, r0 - py)
-    lat = 2 * math.atan((EARTH * f / r) ** (1 / n)) - math.pi / 2
-    return max(-85, min(85, math.degrees(lat))), proj["lon"] + math.degrees(theta / n)
-
-def mercator(lat, lon, zoom):
-    size = 256 * 2 ** zoom
-    y = math.asinh(math.tan(math.radians(lat)))
-    return (lon + 180) / 360 * size, (1 - y / math.pi) / 2 * size
-
 # ---- Telemetrie (scs-telemetry.dll 1.12.1, nur lesend) ----
 def read_telemetry():
     """Öffnet nur den vom Plugin angelegten Speicher; legt nie selbst einen an."""
@@ -966,375 +955,44 @@ def parse_telemetry(b):
     if not b[0]:
         return None
     f = lambda o: struct.unpack_from("<f", b, o)[0]
-    x, _, z = struct.unpack_from("<ddd", b, 2200)
-    return {"game": struct.unpack_from("<I", b, 52)[0], "capacity": f(704), "speed": f(768), "fuel": f(820),
-            "range": f(828), "warning": bool(b[1564]), "x": x, "z": z,
-            "heading": (1 - struct.unpack_from("<d", b, 2224)[0]) % 1 * 360,
-            "attached": bool(b[6080]), "body": b[7048:7112].split(b"\0")[0].decode("ascii", "replace")}
+    x, y, z = struct.unpack_from("<ddd", b, 2200)
+    return {"game": struct.unpack_from("<I", b, 52)[0], "capacity": f(704), "speed": f(768), "fuel": f(1000),
+            "range": f(1008), "fuel_ok": 0 <= f(1000) <= f(704) * 1.01 + 1 and f(704) > 0, "warning": bool(b[1564]), "x": x, "y": y, "z": z,
+            "heading": (1 - struct.unpack_from("<f", b, 2224)[0]) % 1 * 360,  # SDK: Orientierung als float32 nach der Position
+            "attached": bool(b[6080]), "body": b[7048:7112].split(b"\0")[0].decode("ascii", "replace"), "job": parse_job(b)}
 
-WEB_PAGE = """<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TruckDispo Karte</title><style>html,body,#m{margin:0;height:100%;font:15px sans-serif;background:#aad3df;color:#111}canvas{touch-action:none}
-.dunkel{filter:invert(1) hue-rotate(180deg) brightness(.95)}
-.b{position:fixed;z-index:1000;background:#fff;border-radius:8px;padding:8px}#t{right:8px;top:8px}
-#i{left:8px;right:8px;bottom:20px;white-space:pre-line;max-height:32vh;overflow:auto}</style>
-<div id="m"></div><div class="b" id="t"><label><input type="checkbox" id="o">Nur grüne/blaue Ziele</label> <button id="f">Gesamtkarte</button>
-<button id="c">LKW zentrieren</button> <label><input type="checkbox" id="k">Dunkel</label></div><div class="b" id="i">Lade ...</div><script>
-const $=i=>document.getElementById(i);let d=null,sel=null,key='',view=null,pc=null,started=false;
-const el=(t,a)=>Object.assign(document.createElement(t),a),shown=k=>d.cities[k].ok||!$('o').checked,
-keys=()=>Object.keys(d.cities).filter(k=>d.cities[k].ll&&shown(k)).sort((a,b)=>d.cities[a].ok-d.cities[b].ok),col=q=>q.ok?d.green:'#8a6a6a';
-function show(){const q=d.cities[sel];$('i').textContent=(q?q.n+'\\n'+(q.firms.join('\\n')||'keine passende Ladung'):'Stadt antippen. Anhänger: '+d.trailer)
-+(d.tour.length?'\\nTour: '+d.tour.map(k=>d.cities[k].n).join(' > '):'')+(d.fuel?'\\n'+d.fuel:'')}
-function pick(k){sel=k;view.draw();show()}
-function leaf(){const map=L.map('m',{zoomControl:false,maxBoundsViscosity:1}).setView([50,10],4),layer=L.layerGroup().addTo(map);let tiles,fitZoom=4;
-const base=()=>{if(tiles)tiles.remove();tiles=L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-{subdomains:'abc',className:$('k').checked?'dunkel':'',attribution:'&copy; OpenStreetMap-Mitwirkende'}).addTo(map)};$('k').onchange=base;base();
-const v={fit(){const a=keys().map(k=>d.cities[k].ll);if(a.length){const b=L.latLngBounds(a),padLat=Math.max(.02,(b.getNorth()-b.getSouth())*.05),padLon=Math.max(.02,(b.getEast()-b.getWest())*.05),bounds=L.latLngBounds([b.getSouth()-padLat,b.getWest()-padLon],[b.getNorth()+padLat,b.getEast()+padLon]);map.setMinZoom(0);map.setMaxBounds(bounds);map.fitBounds(b,{padding:[map.getSize().x*.03,map.getSize().y*.03]});fitZoom=map.getZoom();map.setMinZoom(fitZoom);map.setMaxBounds(bounds)}},
-center(){if(d.truck)map.setView(d.truck.ll,Math.max(map.getZoom(),fitZoom))},
-draw(){layer.clearLayers();const zoom=map.getZoom(),near=zoom>=fitZoom+2,used=[];
-for(const [a,b] of d.ferries)if(d.cities[a].ll&&d.cities[b].ll&&shown(a)&&shown(b))L.polyline([d.cities[a].ll,d.cities[b].ll],{color:'#345',weight:1,dashArray:'5 4'}).addTo(layer);
-const tour=d.tour.map(k=>d.cities[k].ll).filter(Boolean);L.polyline(tour,{color:'#e6a100',weight:4}).addTo(layer);L.polyline(d.track,{color:'#7a1fa2',weight:3}).addTo(layer);
-for(const k of keys()){const q=d.cities[k],radius=zoom>=fitZoom+2?5.5:zoom===fitZoom+1?4:3;L.circleMarker(q.ll,{radius,color:zoom>=fitZoom+2?(q.port?'#111':'#fff'):'transparent',weight:zoom>=fitZoom+2&&(q.ok||q.port)?1:0,fillColor:col(q),fillOpacity:1}).on('click',()=>pick(k)).addTo(layer)}
-for(const k of keys().reverse()){const q=d.cities[k],must=k===sel||d.tour.includes(k);if(!must&&!q.ok&&!near)continue;
-const p=map.latLngToContainerPoint(q.ll),w=q.n.length*8,dx=zoom<=fitZoom?30:near?2:14,dy=zoom<=fitZoom?33:near?19:26;if(!must&&used.some(u=>Math.abs(u[0]-p.x)<(u[2]+w)/2+dx&&Math.abs(u[1]-p.y)<dy))continue;used.push([p.x,p.y,w]);
-L.tooltip({permanent:true,direction:'right'}).setLatLng(q.ll).setContent(el('span',{textContent:q.n})).addTo(layer)}
-if(d.truck){const a=el('div',{textContent:'▲'});a.style.cssText='font-size:24px;color:#d00;transform:rotate('+d.truck.heading+'deg)';
-L.marker(d.truck.ll,{icon:L.divIcon({html:a,className:'',iconSize:[24,24]})}).addTo(layer)}}};map.on('zoomend',()=>d&&v.draw());return v}
-function plain(){const c=el('canvas',{}),g=c.getContext('2d');$('m').replaceChildren(c);let s=null,x=0,y=0,drag=null;
-const M=q=>[(q[1]+180)/360,(1-Math.asinh(Math.tan(q[0]*Math.PI/180))/Math.PI)/2],P=q=>{const m=M(q);return[m[0]*s+x,m[1]*s+y]};
-const path=(a,col,w)=>{g.strokeStyle=col;g.lineWidth=w;g.beginPath();a.forEach((q,n)=>g[n?'lineTo':'moveTo'](...P(q)));g.stroke()};
-const v={fit(){const a=keys().map(k=>M(d.cities[k].ll));if(!a.length)return;const xs=a.map(p=>p[0]),ys=a.map(p=>p[1]),x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
-s=.94*Math.min(innerWidth/(x1-x0||1),innerHeight/(y1-y0||1));x=innerWidth/2-(x0+x1)/2*s;y=innerHeight/2-(y0+y1)/2*s;v.draw()},
-center(){if(d.truck){const p=P(d.truck.ll);x+=innerWidth/2-p[0];y+=innerHeight/2-p[1];v.draw()}},
-draw(){c.width=innerWidth;c.height=innerHeight;if(s===null)return;
-for(const [a,b] of d.ferries)if(d.cities[a].ll&&d.cities[b].ll)path([d.cities[a].ll,d.cities[b].ll],'#567',1);
-path(d.tour.map(k=>d.cities[k].ll).filter(Boolean),'#e6a100',4);path(d.track,'#7a1fa2',3);
-for(const k of keys()){const q=d.cities[k],p=P(q.ll);g.fillStyle=col(q);g.beginPath();g.arc(p[0],p[1],q.ok?4:2,0,7);g.fill();if(k===sel||d.tour.includes(k)){g.fillStyle='#111';g.fillText(q.n,p[0]+8,p[1])}}
-if(d.truck){const p=P(d.truck.ll);g.fillStyle='#d00';g.fillRect(p[0]-6,p[1]-6,12,12)}}};
-c.onwheel=e=>{e.preventDefault();const f=e.deltaY<0?1.3:1/1.3;x=e.clientX-(e.clientX-x)*f;y=e.clientY-(e.clientY-y)*f;s*=f;v.draw()};
-c.onpointerdown=e=>drag=[e.clientX,e.clientY,0];c.onpointermove=e=>{if(!drag)return;const a=e.clientX-drag[0],b=e.clientY-drag[1];x+=a;y+=b;drag=[e.clientX,e.clientY,drag[2]+Math.abs(a)+Math.abs(b)];v.draw()};
-c.onpointerup=e=>{if(drag&&drag[2]<8&&d)pick(keys().find(k=>{const p=P(d.cities[k].ll);return Math.hypot(p[0]-e.clientX,p[1]-e.clientY)<18})||null);drag=null};return v}
-$('o').onchange=()=>d&&view.draw();$('f').onclick=()=>d&&view.fit();$('c').onclick=()=>d&&view.center();
-async function load(){try{const t=await(await fetch('data.json')).text();if(t!==key){const n=JSON.parse(t);key=t;if(n.cities){const fresh=!d||d.game!==n.game;d=n;if(!d.cities[sel])sel=null;
-if(d.only!==pc){pc=d.only;$('o').checked=pc}if(fresh)view.fit();view.draw();show()}}}catch(e){$('i').textContent='Keine Verbindung zum PC.'}setTimeout(load,1500)}
-function start(make){if(started)return;started=true;view=make();load()}
-document.head.append(el('link',{rel:'stylesheet',href:'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css',integrity:'sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H',crossOrigin:'anonymous'}),
-el('script',{src:'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js',integrity:'sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH',crossOrigin:'anonymous',onload:()=>start(leaf),onerror:()=>start(plain)}));
-setTimeout(()=>start(plain),5000);
-</script>"""
+# Auftragsfelder im Shared Memory: Position und Länge je Feld aus dem SCS-Telemetrie-SDK.
+# None = nicht eingetragen: dann wird kein Auftrag erkannt und die Stadt wie bisher in der Nähe gewählt.
+JOB_LAYOUT = None  # {"city_src_id": (offset, len), "city_dst_id": (offset, len), "cargo_id": (offset, len), "navigation_distance": (offset, 4)}
 
-def lan_address():
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("10.255.255.255", 1))  # sendet nichts
-            return sock.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
+def parse_job(b):
+    """Aktiver Auftrag: {src, dst, cargo, left_km} oder None (kein Auftrag / Layout unbekannt)."""
+    if not JOB_LAYOUT:
+        return None
+    def text(key):
+        off, length = JOB_LAYOUT[key]
+        return b[off:off + length].split(b"\0")[0].decode("ascii", "replace").strip().lower()
+    dst = text("city_dst_id")
+    if not dst:
+        return None
+    meters = struct.unpack_from("<f", b, JOB_LAYOUT["navigation_distance"][0])[0]
+    return {"src": text("city_src_id"), "dst": dst, "cargo": text("cargo_id"), "left_km": meters / 1000.0}
 
-class MapMixin:
-    def map_page(self, nb):
-        page = ttk.Frame(nb)
-        nb.add(page, text="🗺️ Dispo-Karte")
-        self.map_tab, self.server, self.web_state = page, None, b"{}"
-        self.tour, self.picked, self.view, self.drag, self.cities, self.ferries = [], None, None, None, {}, []
-        self.auto_fit, self.truck, self.track, self.live_job, self.last_track = True, None, [], None, 0
-        self.tiles, self.tile_wait, self.pool = {}, set(), ThreadPoolExecutor(4)
-        self.only_green, self.planning, self.tablet, self.record = (tk.BooleanVar() for _ in range(4))
+class TelemetryMixin:
+    def telemetry_bar(self, parent):
+        """Live-Telemetrie im Tab „Stadt & Anhänger“: Schalter und Statuszeile (Tank, Reichweite, Tempo)."""
+        bar = ttk.Frame(parent, padding=(6, 4))
+        bar.pack(fill="x")
         self.live = tk.BooleanVar(value=bool(self.cfg.get("live", False)))
-        bars = [ttk.Frame(page, padding=(4, 2)) for _ in range(3)]
-        for bar in bars:
-            bar.pack(fill="x")
-
-        def add(row, widget, **options):
-            widget(bars[row], **options).pack(side="left", padx=3)
-
-        add(0, ttk.Label, text="Anhänger")
-        self.map_trailer = ttk.Combobox(bars[0], state="readonly", width=24)
-        self.map_trailer.pack(side="left")
-        self.map_trailer.bind("<<ComboboxSelected>>", lambda e: self.pick_trailer())
-        add(0, ttk.Checkbutton, text="Tour planen", variable=self.planning)
-        add(0, ttk.Button, text="Etappe zurück", command=lambda: self.cut_tour(-1))
-        add(0, ttk.Button, text="Tour löschen", command=lambda: self.cut_tour(0))
-        add(1, ttk.Checkbutton, text="Nur grüne/blaue Ziele", variable=self.only_green, command=self.map_refresh)
-        add(1, ttk.Button, text="Gesamtkarte", command=self.map_fit)
-        add(1, ttk.Checkbutton, text="📱 Tablet-Ansicht (WLAN)", variable=self.tablet, command=self.toggle_tablet)
-        self.address = tk.StringVar()
-        ttk.Entry(bars[1], textvariable=self.address, state="readonly", width=26).pack(side="left")
-        add(2, ttk.Checkbutton, text="Live-GPS & Tank-Check (nur lokal)", variable=self.live, command=self.toggle_live)
-        add(2, ttk.Button, text="LKW zentrieren", command=self.center_truck)
-        add(2, ttk.Checkbutton, text="Route als Spur aufzeichnen", variable=self.record)
-        add(2, ttk.Button, text="Spur speichern", command=self.save_track)
-        add(2, ttk.Button, text="Spur laden", command=self.load_track)
-        add(2, ttk.Button, text="Spur löschen", command=self.clear_track)
+        self.live_job, self.truck, self.last_city = None, None, None
+        self.last_job_key, self.fuel_warned = None, False
         self.fuel_text = tk.StringVar()
-        ttk.Label(page, textvariable=self.fuel_text, padding=(6, 0)).pack(fill="x")
-        body = ttk.Frame(page)
-        body.pack(fill="both", expand=True)
-        self.side = tk.Text(body, width=34, wrap="word", state="disabled")
-        self.side.pack(side="right", fill="y")
-        c = self.canvas = tk.Canvas(body, background="#aad3df", highlightthickness=0)
-        c.pack(side="left", fill="both", expand=True)
-        c.bind("<ButtonPress-1>", lambda e: setattr(self, "drag", (e.x, e.y, 0)))
-        c.bind("<B1-Motion>", self.map_drag)
-        c.bind("<ButtonRelease-1>", self.map_click)
-        c.bind("<MouseWheel>", lambda e: self.map_zoom(1 if e.delta > 0 else -1, e.x, e.y))
-        c.bind("<Configure>", lambda e: self.map_draw())
-        nb.bind("<<NotebookTabChanged>>", lambda e: self.map_refresh(), add="+")
+        ttk.Checkbutton(bar, text="Live-Telemetrie (nur lokal)", variable=self.live,
+                        command=self.toggle_live).pack(side="left", padx=3)
+        ttk.Label(bar, textvariable=self.fuel_text).pack(side="left", padx=10)
         if self.live.get():
             self.live_job = self.after(1500, self.tick_live)
 
-    def latlon(self, x, z):
-        code = SPIEL["code"]
-        return scs_to_latlon(x, z, self.data.get("proj") or PROJ[code], code)
-
-    def map_cities(self):
-        d, choice = self.data, self.map_trailer.get()
-        body = None if choice in ("", "Alle") else choice
-        ports = {port_city(d, p) for p in d.get("ports", {})}
-        result = {}
-        for city, (sx, sz) in d.get("pos", {}).items():
-            green = [r for r in port_loads(d, city, body) if r[0] == "Grün"]
-            x, z = (sx + 0.5) * 4000, (sz + 0.5) * 4000
-            result[city] = {"n": clean_name(city, d["cities"].get(city, city)), "xz": [x, z], "ll": self.latlon(x, z),
-                            "ok": bool(green), "port": city in ports,
-                            "firms": [f"{r[1].replace('_', ' ')}: {r[3]}" for r in green]}
-        return result
-
-    def map_refresh(self):
-        if self.nb.select() != str(self.map_tab) and not self.server:
-            return
-        self.map_trailer["values"] = self.trailer["values"]
-        self.map_trailer.set(self.trailer.get())
-        self.cities = self.map_cities() if self.data.get("depots") else {}
-        for n, city in enumerate(self.tour):  # Etappen ohne Anschlussladung fallen weg
-            if city not in self.cities or not self.cities[city]["ok"]:
-                del self.tour[n:]
-                break
-        links = [(port_city(self.data, a), port_city(self.data, b)) for a, b in self.data.get("links", [])]
-        self.ferries = sorted({tuple(sorted(x)) for x in links if x[0] in self.cities and x[1] in self.cities})
-        self.map_draw()
-        self.map_side()
-
-    def colors_for_map(self):
-        return ("#0072B2", "#E69F00") if self.colorblind.get() else ("#1a9e3f", "#ff0000")
-
-    def shown(self, city):
-        return self.cities[city]["ok"] or not self.only_green.get()
-
-    def screen(self, ll):
-        zoom, ox, oy = self.view
-        x, y = mercator(*ll, zoom)
-        return x - ox, y - oy
-
-    def map_fit(self):
-        self.auto_fit = True
-        self.map_draw()
-
-    def fit_view(self, w, h):
-        lats, lons = zip(*(v["ll"] for v in self.cities.values()))
-        for zoom in range(12, 1, -1):  # größte Stufe, in der alles zwischen 3 % und 97 % liegt
-            x0, y0 = mercator(max(lats), min(lons), zoom)
-            x1, y1 = mercator(min(lats), max(lons), zoom)
-            if x1 - x0 <= w * 0.94 and y1 - y0 <= h * 0.94:
-                break
-        self.fit_zoom = zoom
-        return [zoom, (x0 + x1 - w) / 2, (y0 + y1 - h) / 2]
-
-    def clamp_view(self, w, h):
-        if not self.view or not self.cities:
-            return
-        zoom, ox, oy = self.view
-        zoom = max(getattr(self, "fit_zoom", zoom), min(12, zoom))
-        scale = 2 ** (zoom - self.view[0])
-        ox, oy = ox * scale, oy * scale
-        pts = [mercator(*v["ll"], zoom) for v in self.cities.values()]
-        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-        mx = max(24, (max(xs) - min(xs)) * .05)
-        my = max(24, (max(ys) - min(ys)) * .05)
-        lo_x, hi_x = min(xs) - mx, max(xs) + mx - w
-        lo_y, hi_y = min(ys) - my, max(ys) + my - h
-        ox = (lo_x + hi_x) / 2 if lo_x > hi_x else max(lo_x, min(hi_x, ox))
-        oy = (lo_y + hi_y) / 2 if lo_y > hi_y else max(lo_y, min(hi_y, oy))
-        self.view = [zoom, ox, oy]
-
-    def tile(self, key):
-        if key in self.tiles:
-            return self.tiles[key]
-        if key not in self.tile_wait:
-            self.tile_wait.add(key)
-            self.pool.submit(self.fetch_tile, key)
-
-    def fetch_tile(self, key):
-        zoom, x, y = key
-        path, data = APP / "tiles_osm" / f"{zoom}_{x}_{y}.png", None
-        try:
-            if path.is_file():
-                data = path.read_bytes()
-            else:
-                url = f"https://tile.openstreetmap.org/{zoom}/{x}/{y}.png"
-                data = download_bytes(url, 8, {"User-Agent": "TruckDispo/6.0 (https://github.com/wolf5512/TruckListen)"})
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
-        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-            log(f"Kachel {key}: {e}")
-        self.q.put(("tile", (key, data)))
-
-    def tile_done(self, key, data):
-        if not data:  # offline: nach einer Minute erneut versuchen
-            return self.after(60000, self.tile_wait.discard, key)
-        self.tile_wait.discard(key)
-        if len(self.tiles) > 300:
-            self.tiles.clear()
-        try:
-            self.tiles[key] = tk.PhotoImage(data=base64.b64encode(data))
-        except tk.TclError as e:
-            return log(f"Kachel unlesbar {key}: {e}")
-        if not getattr(self, "redraw_job", None):
-            self.redraw_job = self.after(150, self.map_draw)
-
-    def map_draw(self):
-        self.redraw_job = None
-        c = self.canvas
-        c.delete("all")
-        if not self.cities:
-            c.create_text(20, 20, anchor="nw", text="Keine Koordinaten - bitte einmal „Jetzt prüfen“.")
-            return
-        w, h = max(c.winfo_width(), 200), max(c.winfo_height(), 200)
-        if self.auto_fit or not self.view:
-            self.view = self.fit_view(w, h)
-        self.clamp_view(w, h)
-        zoom, ox, oy = self.view
-        for tx in range(int(ox // 256), int((ox + w) // 256) + 1):
-            for ty in range(max(0, int(oy // 256)), min(2 ** zoom, int((oy + h) // 256) + 1)):
-                image = self.tile((zoom, tx % 2 ** zoom, ty))
-                if image:
-                    c.create_image(tx * 256 - ox, ty * 256 - oy, anchor="nw", image=image)
-        at = {k: self.screen(v["ll"]) for k, v in self.cities.items()}
-        for a, b in self.ferries:
-            if self.shown(a) and self.shown(b):
-                c.create_line(*at[a], *at[b], fill="#334455", dash=(4, 4))
-        for a, b in zip(self.tour, self.tour[1:]):
-            c.create_line(*at[a], *at[b], width=4, fill="#e6a100", arrow="last")
-        if len(self.track) > 1:
-            c.create_line(*[n for p in self.track for n in self.screen(self.latlon(*p))], width=3, fill="#7a1fa2")
-        fit_zoom = getattr(self, "fit_zoom", zoom)
-        near = zoom >= fit_zoom + 2
-        green = self.colors_for_map()[0]
-        order = sorted(filter(self.shown, self.cities), key=lambda k: self.cities[k]["ok"])
-        for city in order:
-            (x, y), info = at[city], self.cities[city]
-            r = (2.75 if zoom >= fit_zoom + 2 else 2.0 if zoom == fit_zoom + 1 else 1.5)
-            c.create_oval(x - r, y - r, x + r, y + r, fill=green if info["ok"] else "#8a6a6a",
-                          outline=("black" if info["port"] else "white" if info["ok"] else "") if zoom >= fit_zoom + 2 else "")
-        first = [k for k in (self.picked, *self.tour) if k in self.cities]
-        used, font = [], ("Segoe UI", max(9, self.fontsize.get() - 2), "bold")
-        label_candidates = first + [k for k in order[::-1] if near or self.cities[k]["ok"]]
-        min_dx, min_dy = (30, 15) if zoom <= fit_zoom else (2, 1) if near else (14, 8)
-        for city in dict.fromkeys(label_candidates):
-            x, y = at[city]
-            if not (0 <= x <= w and 0 <= y <= h):
-                continue
-            item = c.create_text(x + 8, y, anchor="w", text=self.cities[city]["n"], font=font, fill="#111111")
-            box = c.bbox(item)
-            if any(box[0] < b[2] + min_dx and box[2] > b[0] - min_dx and
-                   box[1] < b[3] + min_dy and box[3] > b[1] - min_dy for b in used):
-                c.delete(item)
-            else:
-                used.append(box)
-        if self.truck:
-            x, y = self.screen(self.latlon(self.truck["x"], self.truck["z"]))
-            a = math.radians(self.truck["heading"])
-            tip = lambda turn, size: (x + math.sin(a + turn) * size, y - math.cos(a + turn) * size)
-            c.create_polygon(*tip(0, 14), *tip(2.5, 11), *tip(-2.5, 11), fill="#d00000", outline="white", width=2)
-        text = c.create_text(w - 4, h - 4, anchor="se", text="© OpenStreetMap-Mitwirkende", font=("Segoe UI", 8))
-        c.tag_lower(c.create_rectangle(c.bbox(text), fill="white", outline=""), text)
-
-    def map_side(self):
-        info = self.cities.get(self.picked)
-        lines = ([info["n"], "Ladung vorhanden" if info["ok"] else "Keine passende Ladung", *info["firms"], ""]
-                 if info else ["Stadt anklicken.", "Schwarzer Rand = Hafen.", ""])
-        if self.tour:
-            lines += ["Tour:"] + [f"{n}. {self.cities[c]['n']}" for n, c in enumerate(self.tour, 1)]
-        chosen = self.map_trailer.get()
-        if chosen not in ("", "Alle") and (not self.picked or not self.cities.get(self.picked, {}).get("ok")):
-            green_cities = [c for c, v in self.cities.items() if v["ok"]]
-            if green_cities:
-                if self.truck:
-                    origin = (self.truck["x"] / 4000, self.truck["z"] / 4000)
-                elif self.picked in self.data.get("pos", {}):
-                    origin = self.data["pos"][self.picked]
-                else:
-                    coords = list(self.data.get("pos", {}).values())
-                    origin = (sum(x for x, _ in coords) / len(coords), sum(z for _, z in coords) / len(coords)) if coords else (0, 0)
-                nearest = min(green_cities, key=lambda c: (self.data["pos"][c][0]-origin[0])**2 + (self.data["pos"][c][1]-origin[1])**2)
-                sx, sz = self.data["pos"][nearest]
-                km = math.hypot((sx-origin[0])*4, (sz-origin[1])*4)
-                lines += [f"Billigste Schnellreise: {self.cities[nearest]['n']} (~{km*1.15:.0f} €)"]
-        self.side.configure(state="normal", font=("Segoe UI", self.fontsize.get()))
-        self.side.delete("1.0", "end")
-        self.side.insert("1.0", "\n".join(lines))
-        self.side.configure(state="disabled")
-        self.web_update()
-
-    def web_update(self):
-        if not self.server:
-            return
-        green, red = self.colors_for_map()
-        truck = self.truck and {"ll": self.latlon(self.truck["x"], self.truck["z"]), "heading": self.truck["heading"]}
-        self.web_state = json.dumps({
-            "game": SPIEL["code"], "trailer": self.trailer.get() or "Alle", "green": green, "cities": self.cities,
-            "ferries": self.ferries, "tour": self.tour, "only": self.only_green.get(), "truck": truck,
-            "track": [self.latlon(*p) for p in self.track], "fuel": self.fuel_text.get()}).encode("utf-8")
-
-    def map_drag(self, e):
-        if not self.drag or not self.view:
-            return
-        x, y, moved = self.drag
-        self.auto_fit = False
-        before = self.view[1:]
-        self.view[1] -= e.x - x
-        self.view[2] -= e.y - y
-        self.clamp_view(max(self.canvas.winfo_width(), 200), max(self.canvas.winfo_height(), 200))
-        self.canvas.move("all", before[0] - self.view[1], before[1] - self.view[2])
-        self.drag = (e.x, e.y, moved + abs(e.x - x) + abs(e.y - y))
-
-    def map_zoom(self, step, x, y):
-        if not self.view:
-            return
-        zoom, ox, oy = self.view
-        new = max(getattr(self, "fit_zoom", zoom), min(12, zoom + step))
-        f = 2 ** (new - zoom)
-        self.auto_fit = False
-        self.view = [new, (ox + x) * f - x, (oy + y) * f - y]
-        self.map_draw()
-
-    def map_click(self, e):
-        moved, self.drag = self.drag and self.drag[2], None
-        if moved is None or not self.cities:
-            return
-        if moved > 5:
-            return self.map_draw()
-        dist = lambda k: (self.screen(self.cities[k]["ll"])[0] - e.x) ** 2 + (self.screen(self.cities[k]["ll"])[1] - e.y) ** 2
-        near = min(filter(self.shown, self.cities), key=dist, default=None)
-        if not near or dist(near) > 144:
-            return
-        self.picked = near
-        if self.planning.get():
-            if not self.cities[near]["ok"]:
-                self.status.set("Nicht als Etappe: Dort gibt es keine Anschlussladung.")
-            elif not self.tour or self.tour[-1] != near:
-                self.tour.append(near)
-        self.map_draw()
-        self.map_side()
-
-    def cut_tour(self, keep):
-        del self.tour[keep if keep else 0:]
-        self.map_refresh()
-
-    def pick_trailer(self):
-        self.trailer.set(self.map_trailer.get())
-        self.user_show()
-
-    # ---- Live-GPS ----
     def toggle_live(self):
         self.cfg["live"] = self.live.get()
         save(CONFIG, self.cfg)
@@ -1344,7 +1002,7 @@ class MapMixin:
         if not self.live.get():
             self.truck = None
             self.fuel_text.set("")
-            return self.map_refresh()
+            return
         source = app_dir() / "scs-telemetry.dll"
         game = Path(self.cfg.get(SPIEL["game"], ""))
         target = game / "bin" / "win_x64" / "plugins" / "scs-telemetry.dll"
@@ -1365,6 +1023,8 @@ class MapMixin:
 
     def tick_live(self):
         self.live_job = self.after(1000, self.tick_live)
+        if self.busy:  # während eines Scans keine Telemetrie-Zugriffe (der Termin bleibt erhalten)
+            return
         try:
             t = read_telemetry()
             if t and t["game"] != {"ets2": 1, "ats": 2}[SPIEL["code"]]:
@@ -1378,117 +1038,71 @@ class MapMixin:
         if not t:
             self.fuel_text.set("Live: warte auf das Spiel (gewähltes Spiel mit Plugin starten).")
             return
+        if time.time() - getattr(self, "last_diag", 0) >= 10:  # Diagnose: Rohwerte ins Log
+            self.last_diag = time.time()
+            log(f"Telemetrie x={t['x']:.1f} y={t['y']:.1f} z={t['z']:.1f} heading={t['heading']:.1f}")
         warn = "  ⚠ Bitte tanken!" if t["warning"] else ""
-        self.fuel_text.set(f"Tank {t['fuel']:.0f} von {t['capacity']:.0f} l, Restreichweite {t['range']:.0f} km, "
-                           f"{abs(t['speed']) * 3.6:.0f} km/h{warn}")
+        tank = (f"Tank {t['fuel']:.0f} von {t['capacity']:.0f} l, Restreichweite {t['range']:.0f} km, "
+                f"{abs(t['speed']) * 3.6:.0f} km/h{warn}")
         name = trailer(t["body"]) if t["attached"] else None
         if name and name != self.trailer.get() and name in self.trailer["values"]:
             self.trailer.set(name)
             self.user_show()
-        spots = {c: ((p[0] + .5) * 4000 - t["x"]) ** 2 + ((p[1] + .5) * 4000 - t["z"]) ** 2
-                 for c, p in self.data.get("pos", {}).items()}
-        city = min(spots, key=spots.get, default=None)
-        if city and spots[city] < 3000 ** 2 and city != self.picked:
-            self.picked = city
-            label = next((n for n, k in self.city_ids.items() if k == city), None)
-            if label:
-                self.target.set(label)
-                self.show()
-        if self.record.get() and time.time() - self.last_track >= 3:
-            self.last_track = time.time()
-            self.track.append([round(t["x"]), round(t["z"])])
-        self.map_refresh()
+        cities = self.data.get("cities", {})
+        job = t.get("job")
+        if job and job["dst"] in cities:  # aktiver Auftrag: Zielstadt einstellen, Auftrag anzeigen
+            src = clean_name(job["src"], cities[job["src"]]) if job["src"] in cities else "?"
+            dst = clean_name(job["dst"], cities[job["dst"]])
+            self.fuel_text.set(f"Auftrag: {src} → {dst} (noch {job['left_km']:.0f} km) | {tank}")
+            key = (job["src"], job["dst"], job["cargo"])
+            if key != self.last_job_key:  # neuer Auftrag: Zielstadt setzen, einmal ansagen
+                self.last_job_key = key
+                label = next((n for n, k in self.city_ids.items() if k == job["dst"]), None)
+                if label:
+                    self.target.set(label)
+                    self.show()
+                body = None if self.trailer.get() == "Alle" else self.trailer.get()
+                greens = len([r for r in port_loads(self.data, job["dst"], body) if r[0] == "Grün"])
+                self.speak(f"Neuer Auftrag von {src} nach {dst}. {greens} grüne Anschlussfirmen am Zielort.")
+        else:  # ohne Auftrag: nächste Stadt in der Nähe erkennen
+            self.fuel_text.set(tank)
+            self.last_job_key = None
+            spots = {c: (p[0] * 4000 - t["x"]) ** 2 + (p[1] * 4000 - t["z"]) ** 2
+                     for c, p in self.data.get("pos", {}).items()}
+            city = min(spots, key=spots.get, default=None)
+            if city and spots[city] < 3000 ** 2 and city != self.last_city:
+                self.last_city = city
+                label = next((n for n, k in self.city_ids.items() if k == city), None)
+                if label:
+                    self.target.set(label)
+                    self.show()
+        if t["warning"]:  # Kraftstoffwarnung einmal pro Tankfüllung
+            if not self.fuel_warned:
+                self.fuel_warned = True
+                self.speak("Achtung, niedriger Kraftstoff. Bitte bald tanken.")
+        else:
+            self.fuel_warned = False
 
-    def center_truck(self):
-        if not self.truck or not self.view:
-            self.status.set("Noch keine Live-Position.")
+    def company_info(self, event):
+        """Doppelklick auf eine Zeile: ausgehende und eingehende Frachten der Firma."""
+        iid = self.cargo.identify_row(event.y)
+        if not iid:
             return
-        zoom = max(self.view[0], 8)
-        x, y = mercator(*self.latlon(self.truck["x"], self.truck["z"]), zoom)
-        self.view = [zoom, x - self.canvas.winfo_width() / 2, y - self.canvas.winfo_height() / 2]
-        self.auto_fit = False
-        self.map_draw()
+        firm = str(self.cargo.item(iid, "values")[1]).split("  —  ")[-1].strip()
+        comp = self.data.get("companies", {}).get(firm)
+        if not comp:
+            return messagebox.showinfo("TruckDispo", f"Keine Firmendaten zu „{firm}“ gefunden.")
 
-    def save_track(self):
-        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("Spur", "*.json")])
-        if path:
-            try:
-                Path(path).write_text(json.dumps({"game": SPIEL["code"], "points": self.track,
-                                                  "trailer": self.trailer.get() or "Alle", "tour": self.tour},
-                                                 ensure_ascii=False), encoding="utf-8")
-            except OSError as e:
-                messagebox.showerror("TruckDispo", f"Speichern nicht möglich: {e}")
+        def names(ids):
+            if not ids:
+                return "keine"
+            text = "\n".join(f"• {x}" for x in sorted(ids)[:40])
+            return text + (f"\n… und {len(ids) - 40} weitere" if len(ids) > 40 else "")
+        messagebox.showinfo("TruckDispo", f"Firma: {firm}\n\nAusgehende Frachten (out): {len(comp['out'])}\n"
+                            f"{names(comp['out'])}\n\nEingehende Frachten (in): {len(comp['in'])}\n{names(comp['in'])}")
 
-    def load_track(self):
-        path = filedialog.askopenfilename(filetypes=[("Spur", "*.json")])
-        if not path:
-            return
-        try:
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
-            if data["game"] != SPIEL["code"]:
-                raise ValueError("Die Spur gehört zum anderen Spiel.")
-            points = [[float(x), float(z)] for x, z in data["points"]]
-            tour = [str(city) for city in data.get("tour", [])]
-            name = str(data.get("trailer", ""))
-            self.track = points
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            return messagebox.showerror("TruckDispo", f"Spur nicht lesbar: {e}")
-        if name in self.trailer["values"]:
-            self.trailer.set(name)
-            self.show()
-        self.tour = [city for city in tour if city in self.data.get("pos", {})]
-        self.map_refresh()
-        if len(self.tour) < len(tour):
-            self.status.set("Ein Teil der Tour passt nicht zu deiner Karte oder deinem Stand und wurde gekürzt.")
 
-    def clear_track(self):
-        if self.track and messagebox.askyesno("TruckDispo", "Aufgezeichnete Spur wirklich löschen?"):
-            self.track = []
-            self.map_refresh()
-
-    def toggle_tablet(self):
-        if not self.tablet.get():
-            return self.stop_tablet()
-        app = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                page = {"/": (WEB_PAGE.encode("utf-8"), "text/html"),
-                        "/data.json": (app.web_state, "application/json")}.get(self.path)
-                if not page:
-                    return self.send_error(404)
-                self.send_response(200)
-                self.send_header("Content-Type", page[1] + "; charset=utf-8")
-                self.send_header("Content-Length", str(len(page[0])))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(page[0])
-
-            def log_message(self, *args):
-                pass  # die fensterlose EXE hat keine Konsole
-
-        for port in range(8765, 8771):
-            try:
-                self.server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-                break
-            except OSError as e:
-                log(f"Port {port}: {e}")
-        if not self.server:
-            self.tablet.set(False)
-            return messagebox.showerror("TruckDispo", "Tablet-Ansicht konnte nicht starten (siehe Log).")
-        self.server.daemon_threads = True
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.address.set(f"http://{lan_address()}:{port}")
-        self.map_refresh()
-
-    def stop_tablet(self):
-        if self.server:
-            self.server.shutdown()
-            self.server.server_close()
-            self.server = None
-        self.address.set("")
-
-class App(MapMixin, tk.Tk):
+class App(TelemetryMixin, tk.Tk):
     def __init__(self):
         super().__init__()
         for font_name in ("TkDefaultFont", "TkTextFont"):
@@ -1501,11 +1115,12 @@ class App(MapMixin, tk.Tk):
         self.geometry("1100x650")
         self.cfg = {"game": GAME, "extractor": "",
                     "update_url": UPDATE_URL, "updater_aktiv": True, "token": "", **load(CONFIG, {})}
-        self.cfg["update_url"] = UPDATE_URL  # fest eingetragen
+        self.cfg["update_url"] = channel_url(self.cfg.get("kanal"))  # fest je Update-Kanal
         if not self.cfg.get("updater_freigeschaltet"):  # alte config.json einmalig umstellen
             self.cfg.update(updater_aktiv=True, updater_freigeschaltet=True)
         self.cfg.setdefault("game_ats", "")
         self.cfg.setdefault("voice_vol", 100)
+        self.restore_geometry()
         select_game(self.cfg.get("spiel", "ets2"))
         self.title(f"TruckDispo {VERSION} – {SPIEL['label']}")
         if not (Path(self.cfg[SPIEL["game"]]) / "def.scs").is_file():
@@ -1519,6 +1134,7 @@ class App(MapMixin, tk.Tk):
         if os.name == "nt" and icon.is_file():
             self.iconbitmap(default=str(icon))
         self.data = load(DATA, {})
+        self.data_cache = {}  # Spieldaten je Spiel im Speicher
         basis = basis_path(SPIEL["code"])
         if not self.data.get("depots") and basis.is_file():
             self.data = load(basis, {})
@@ -1566,12 +1182,19 @@ class App(MapMixin, tk.Tk):
             ttk.Radiobutton(bar, text=GAMES[code]["label"], value=code, variable=self.game, style="Toolbutton",
                             command=self.switch_game).pack(side="right", padx=2)
         games.add_separator()
+        self.channel = tk.StringVar(value=self.cfg.get("kanal") if self.cfg.get("kanal") in CHANNELS else "main")
+        channels = self.channel_menu = tk.Menu(menu, tearoff=0)
+        for key, label in CHANNELS.items():
+            channels.add_radiobutton(label=label, value=key, variable=self.channel, command=self.change_channel)
+        menu.add_cascade(label="Update-Kanal", menu=channels)
         games.add_checkbutton(label="Live-GPS & Tank-Check (nur lokal)", variable=tk.BooleanVar(),
                               command=lambda: None)
         self.live_entry = games.index("end")
         options["menu"] = menu
         options.pack(side="left", padx=3)
         ttk.Button(bar, text="Update suchen", command=lambda: self.job(update)).pack(side="left", padx=3)
+        self.update_badge = ttk.Label(bar, text="", font=("Segoe UI", 11, "bold"), foreground="#1b7a2e")
+        self.update_badge.pack(side="left", padx=8)
         ttk.Label(self, text="© 2026 " + AUTHOR, padding=(6, 0)).pack(side="bottom", anchor="e")
         self.status = tk.StringVar(value="Bereit.")
         ttk.Label(self, textvariable=self.status, padding=6, wraplength=1060).pack(side="bottom", fill="x")
@@ -1595,7 +1218,7 @@ class App(MapMixin, tk.Tk):
         harbour, town = ttk.Frame(nb), ttk.Frame(nb)
         nb.add(harbour, text="Häfen")
         nb.add(town, text="Stadt & Anhänger")
-        self.map_page(nb)
+        self.telemetry_bar(town)
         self.game_menu.entryconfigure(self.live_entry, variable=self.live, command=self.toggle_live)
         top = ttk.Frame(harbour, padding=6)
         top.pack(fill="x")
@@ -1613,9 +1236,12 @@ class App(MapMixin, tk.Tk):
             box.pack(side="left")
             box.bind("<<ComboboxSelected>>", lambda e: self.user_show())
         self.livesearch(self.target, self.user_show)
+        self.no_adr = tk.BooleanVar(value=False)
+        ttk.Checkbutton(pick, text="Nur ohne ADR (Gefahrgut)", variable=self.no_adr, command=self.show).pack(side="left", padx=6)
         self.info = tk.StringVar()
         ttk.Label(pick, textvariable=self.info).pack(side="left", padx=10)
         self.cargo = self.table(town, (("Ampel", 140), ("Firma", 240), ("Ladung", 260), ("Anhänger", 420)))
+        self.cargo.bind("<Double-1>", self.company_info)
         self.apply_colors()
 
     def apply_colors(self):
@@ -1640,7 +1266,6 @@ class App(MapMixin, tk.Tk):
         self.apply_colors()
         if self.data:
             self.show()
-        self.map_refresh()
 
     def livesearch(self, box, command):
         """Beschreibbares Feld; alle Treffer werden gezeigt, gewählt wird erst per Klick oder Enter."""
@@ -1721,7 +1346,7 @@ class App(MapMixin, tk.Tk):
         places = spots = 0
         depots = self.data.get("depots", {})
         for city in sorted(depots, key=lambda c: dekey(clean_name(c, self.data["cities"].get(c, c)))):
-            rows = [r for r in port_loads(self.data, city, body) if r[0] == "Grün"]
+            rows = [r for r in port_loads(self.data, city, body, self.no_adr.get()) if r[0] == "Grün"]
             places += bool(rows)
             spots += len(rows)
             name = clean_name(city, self.data["cities"].get(city, city))
@@ -1742,7 +1367,7 @@ class App(MapMixin, tk.Tk):
             self.info.set("Bitte eine Stadt wählen.")
             return
         body = None if self.trailer.get() == "Alle" else self.trailer.get()
-        rows = port_loads(self.data, city, body)
+        rows = port_loads(self.data, city, body, self.no_adr.get())
         for color, firm, cargo, bodies, note in rows:
             self.cargo.insert("", "end", values=(self.signal(color), firm,
                                                  "Ladung vorhanden" if color == "Grün" else note, bodies),
@@ -1752,15 +1377,15 @@ class App(MapMixin, tk.Tk):
             return
         info = "Ladungen, die du hier abholen kannst"
         if rows[0][0] == "Rot":
-            near = neighbors(self.data, city, body)
+            near = neighbors(self.data, city, body, no_adr=self.no_adr.get())
             if near is None:
                 info = "Für Nachbarstädte einmal „Jetzt prüfen“"
             else:
                 info = "Nächste Städte mit passender Firma:"
-                for other, found in near:
+                for other, found, km in near:
                     name = clean_name(other, self.data["cities"].get(other, other))
                     for r in found:
-                        self.cargo.insert("", "end", values=(self.signal("Grün", "➔"), f"{name.upper()}  —  {r[1]}",
+                        self.cargo.insert("", "end", values=(self.signal("Grün", "➔"), f"{name.upper()} (~{km} km)  —  {r[1]}",
                                                              "Ladung vorhanden", r[3]), tags=("Grün",))
         if self.data.get("errors"):
             info += "  |  Achtung: Einlesen war unvollständig (siehe Log)"
@@ -1787,7 +1412,14 @@ class App(MapMixin, tk.Tk):
         self.start.set("Alle")
         self.show_ports()
         self.show()
-        self.map_refresh()
+
+    def change_channel(self):
+        self.cfg["kanal"] = self.channel.get()
+        self.cfg["update_url"] = channel_url(self.cfg["kanal"])
+        save(CONFIG, self.cfg)
+        self.update_started = False
+        self.status.set(f"Update-Kanal: {CHANNELS[self.cfg['kanal']]}")
+        self.background_check()
 
     def background_check(self):
         """Leiser Update-Check im Hintergrund; ohne Netz passiert einfach nichts."""
@@ -1801,6 +1433,20 @@ class App(MapMixin, tk.Tk):
             except Exception as e:
                 log(f"Update-Check übersprungen: {e}")
         threading.Thread(target=work, daemon=True).start()
+
+    def show_uptodate(self, ok):
+        self.update_badge.configure(text=f"✔ Version {VERSION} ist aktuell" if ok else "")
+
+    def restore_geometry(self):
+        """Fensterposition und -größe aus config.json, nur wenn sichtbar auf dem Bildschirm."""
+        m = re.fullmatch(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", str(self.cfg.get("window_geometry", "")))
+        if not m:
+            return
+        w, h, x, y = map(int, m.groups())
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        if w < 400 or h < 300 or x + w < 80 or y + h < 80 or x > sw - 80 or y > sh - 80:
+            return
+        self.geometry(f"{w}x{h}+{x}+{y}")
 
     def offer_update(self):
         if getattr(self, "update_started", False) or getattr(self, "asking", False):
@@ -1829,29 +1475,32 @@ class App(MapMixin, tk.Tk):
             messagebox.showinfo("TruckDispo", "Bitte erst den laufenden Vorgang abwarten.")
             return
         self.stop_speaking()
+        self.data_cache[SPIEL["code"]] = self.data  # aktuelle Spieldaten merken
         select_game(code)
-        self.truck, self.track, self.auto_fit = None, [], True
+        self.truck = None
         self.cfg["spiel"] = code
         if not game_executable(self.cfg.get(SPIEL["game"], ""), SPIEL["code"]).is_file():
             self.cfg[SPIEL["game"]] = find_game()
         save(CONFIG, self.cfg)
         self.title(f"TruckDispo {VERSION} – {SPIEL['label']}")
-        self.data, self.city_ids = load(DATA, {}), {}
+        self.data = self.data_cache.get(code) or load(DATA, {})  # zuvor geladene Daten aus dem Speicher
+        self.city_ids = {}
         for tree in (self.ports, self.cargo):
             tree.delete(*tree.get_children())
         for box in (self.start, self.target, self.trailer):
             box["values"] = ()
             box.set("")
         self.info.set("")
-        self.tour, self.picked, self.view, self.cities, self.ferries = [], None, None, {}, []
+        self.last_city = None
         self.fill()
-        self.map_refresh()
         if self.data.get("depots"):
             self.status.set(SPIEL["label"] + " geladen.")
         elif (Path(self.cfg[SPIEL["game"]]) / "def.scs").is_file():
             self.job(refresh)
         else:
             self.status.set(f"{SPIEL['label']} nicht gefunden - Ordner unter „Einstellungen“ wählen.")
+        if self.live.get():  # sofort neu verbinden, DLL für das neue Spiel prüfen, ohne 1 s Wartezeit
+            self.toggle_live()
 
     def job(self, func):
         if self.busy:
@@ -1864,9 +1513,14 @@ class App(MapMixin, tk.Tk):
         self.progress.start(12)
         self.status.set("Gestartet - bitte warten, das kann mehrere Minuten dauern ...")
         cfg = self.game_cfg()
+        last_msg = [0.0]  # Status-Meldungen höchstens alle 0,4 s an die Oberfläche
+        def status(s):
+            if time.monotonic() - last_msg[0] >= 0.4:
+                last_msg[0] = time.monotonic()
+                self.q.put(("info", s))
         def work():
             try:
-                self.q.put(("done", func(cfg, lambda s: self.q.put(("info", s)))))
+                self.q.put(("done", func(cfg, status)))
             except Exception as e:
                 log(traceback.format_exc())
                 self.q.put(("done", f"FEHLER: {e}"))
@@ -1876,9 +1530,6 @@ class App(MapMixin, tk.Tk):
         try:
             while not self.q.empty():
                 kind, text = self.q.get()
-                if kind == "tile":
-                    self.tile_done(*text)
-                    continue
                 if kind == "speech":
                     self.play(*text)
                     continue
@@ -1887,6 +1538,9 @@ class App(MapMixin, tk.Tk):
                     if not self.cfg.get("installed_sha256") and sha:
                         self.cfg["installed_sha256"] = sha
                         save(CONFIG, self.cfg)
+                    if not available and not self.busy:
+                        self.status.set(f"Version {VERSION} ist aktuell.")
+                    self.show_uptodate(not available)
                     if available:
                         self.after(0, self.offer_update)
                     continue
@@ -1909,6 +1563,8 @@ class App(MapMixin, tk.Tk):
         if text.startswith("FEHLER"):
             messagebox.showerror("TruckDispo", text)
             return
+        if text.startswith(f"Version {VERSION} ist aktuell"):
+            self.show_uptodate(True)
         if text.startswith(("Fertig", "Geprüft")):
             self.cfg[SPIEL["stamp"]] = stamp(self.game_cfg())
             save(CONFIG, self.cfg)
@@ -1916,7 +1572,8 @@ class App(MapMixin, tk.Tk):
             self.data = load(DATA, {})
             self.fill()
             self.status.set(text)
-        messagebox.showinfo("TruckDispo", text)
+        if not text.startswith(("Fertig", "Geprüft", f"Version {VERSION} ist aktuell")):
+            messagebox.showinfo("TruckDispo", text)  # bei Erfolg kein blockierendes Popup
 
     def report_callback_exception(self, exc, value, tb):
         log("".join(traceback.format_exception(exc, value, tb)))
@@ -2025,9 +1682,7 @@ class App(MapMixin, tk.Tk):
 
             ttk.Button(f, text="Standard-Tasten wiederherstellen", command=reset).pack(anchor="w")
             ttk.Button(f, text="Log öffnen", command=self.open_log).pack(anchor="w", pady=10)
-            ttk.Label(f, wraplength=460, justify="left", text="Karte: © OpenStreetMap-Mitwirkende; "
-                      "Tablet: Leaflet 1.9.4 (BSD-2-Clause). Live-GPS: scs-telemetry 1.12.1, RenCloud, "
-                      "MIT-Lizenz, Copyright (c) 2014 Hans (Lizenztext liegt im Programmordner).").pack(anchor="w", pady=4)
+            ttk.Label(f, wraplength=460, justify="left", text="Liest ausschließlich lokal installierte Spieldateien von Euro Truck Simulator 2 und American Truck Simulator aus. Live-Telemetrie: scs-telemetry 1.12.1, RenCloud, MIT-Lizenz, Copyright (c) 2014 Hans (Lizenztext liegt im Programmordner).").pack(anchor="w", pady=4)
             ttk.Label(f, text=f"TruckDispo {VERSION}\n© 2026 {AUTHOR}").pack(anchor="w")
 
         pages = (("Spiel & Ordner", folders), ("Barrierefreiheit", access), ("Bedienung & Hilfe", helping))
@@ -2058,12 +1713,11 @@ class App(MapMixin, tk.Tk):
             style.configure(name, font=("Segoe UI", size))
         style.configure("TButton", font=("Segoe UI", size, "bold"))
         style.configure("Treeview", font=("Segoe UI", size, "bold"), rowheight=int(size * 2.7))
-        for menu in (*self.menus, self.game_menu):
+        for menu in (*self.menus, self.game_menu, self.channel_menu):
             menu.configure(font=("Segoe UI", size))
         for box in (self.start, self.target, self.trailer):
             box.configure(font=("Segoe UI", size))
         self.apply_colors()
-        self.map_refresh()
 
     def change_font(self):
         self.cfg["font_size"] = self.fontsize.get()
@@ -2163,7 +1817,6 @@ class App(MapMixin, tk.Tk):
 
     def user_show(self):
         self.show()
-        self.map_refresh()
         self.announce(1)
 
     def user_ports(self):
@@ -2216,11 +1869,16 @@ class App(MapMixin, tk.Tk):
         self.bind_keys()
 
     def destroy(self):
+        try:  # nur die Fenstergröße in die aktuelle config.json schreiben
+            cur = load(CONFIG, {})
+            cur["window_geometry"] = self.geometry()
+            save(CONFIG, cur)
+        except Exception as e:
+            log(f"Fenstergröße nicht gespeichert: {e}")
         if hasattr(self, "speaker"):
             self.stop_speaking()
-        if getattr(self, "server", None):
-            self.stop_tablet()
         super().destroy()
+        os._exit(0)  # Prozess sofort beenden, damit das Fenster beim Klick auf X nicht hängt
 
 if __name__ == "__main__":
     if "--basis" in sys.argv:  # nur für build_setup.bat
@@ -2229,7 +1887,7 @@ if __name__ == "__main__":
         code = cfg_basis.get("spiel", "ets2")
         select_game(code)
         data = load(DATA, {})
-        if not data.get("depots") or not data.get("proj") or not data.get("stand") or data.get("game_code") != code:
+        if not data.get("depots") or not data.get("stand") or data.get("game_code") != code:
             print("Liste ist unvollständig - lese die Spieldaten jetzt ein (einige Minuten) ...")
             game = cfg_basis.get(SPIEL["game"], "")
             if not game_executable(game, code).is_file():
