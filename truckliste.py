@@ -15,7 +15,7 @@ if os.name == "nt":
     except Exception:
         pass
 
-VERSION = "6.1.5"
+VERSION = "6.1.8"
 APP = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "TruckListen"
 DATA, CONFIG, LOG = APP / "daten.json", APP / "config.json", APP / "truckliste.log"
 GAMES = {
@@ -986,6 +986,9 @@ class TelemetryMixin:
         self.live = tk.BooleanVar(value=bool(self.cfg.get("live", False)))
         self.live_job, self.truck, self.last_city = None, None, None
         self.last_job_key, self.fuel_warned = None, False
+        self.manual_trailer = False
+        self.last_tel_trailer = ""
+        self.tel_trailer = "Alle"
         self.manual_view = False  # eigenes Nachschauen: Live steuert die Anzeige erst wieder nach 📍
         self.fuel_text = tk.StringVar()
         ttk.Checkbutton(bar, text="Live-Telemetrie (nur lokal)", variable=self.live,
@@ -1002,6 +1005,8 @@ class TelemetryMixin:
             self.live_job = None
         if not self.live.get():
             self.truck = None
+            self.tel_trailer = "Alle"
+            self.show_job()
             self.fuel_text.set("")
             return
         source = app_dir() / "scs-telemetry.dll"
@@ -1036,6 +1041,9 @@ class TelemetryMixin:
 
     def apply_telemetry(self, t):
         self.truck = t
+        self.tel_trailer = (trailer(t["body"]) if t.get("attached") else None) or "Alle" if t else "Alle"
+        if hasattr(self, "job_tree"):
+            self.show_job()
         if not t:
             self.fuel_text.set("Live: warte auf das Spiel (gewähltes Spiel mit Plugin starten).")
             return
@@ -1045,9 +1053,12 @@ class TelemetryMixin:
         warn = "  ⚠ Bitte tanken!" if t["warning"] else ""
         tank = (f"Tank {t['fuel']:.0f} von {t['capacity']:.0f} l, Restreichweite {t['range']:.0f} km, "
                 f"{abs(t['speed']) * 3.6:.0f} km/h{warn}")
-        name = trailer(t["body"]) if t["attached"] else None
-        if name and name != self.trailer.get() and name in self.trailer["values"]:
-            self.trailer.set(name)
+        tr = trailer(t["body"]) if t["attached"] else None
+        if tr != self.last_tel_trailer:
+            self.manual_trailer = False
+        self.last_tel_trailer = tr or ""
+        if tr and tr in self.trailer["values"] and not self.manual_trailer and tr != self.trailer.get():
+            self.trailer.set(tr)
             self.user_show()
         cities = self.data.get("cities", {})
         job = t.get("job")
@@ -1075,6 +1086,7 @@ class TelemetryMixin:
             city = min(spots, key=spots.get, default=None)
             if city and spots[city] < 3000 ** 2 and city != self.last_city:
                 self.last_city = city
+                self.show_job()
                 label = next((n for n, k in self.city_ids.items() if k == city), None)
                 if label and not self.manual_view:  # eigene Auswahl wird nicht überschrieben
                     self.target.set(label)
@@ -1087,12 +1099,13 @@ class TelemetryMixin:
         else:
             self.fuel_warned = False
 
-    def company_info(self, event):
+    def company_info(self, event, tree=None):
         """Doppelklick auf eine Zeile: ausgehende und eingehende Frachten der Firma."""
-        iid = self.cargo.identify_row(event.y)
+        tree = tree or self.tree
+        iid = tree.identify_row(event.y)
         if not iid:
             return
-        firm = str(self.cargo.item(iid, "values")[1]).split("  —  ")[-1].strip()
+        firm = str(tree.item(iid, "values")[1]).split("  —  ")[-1].strip()
         comp = self.data.get("companies", {}).get(firm)
         if not comp:
             return messagebox.showinfo("TruckDispo", f"Keine Firmendaten zu „{firm}“ gefunden.")
@@ -1124,7 +1137,9 @@ class App(TelemetryMixin, tk.Tk):
             self.cfg.update(updater_aktiv=True, updater_freigeschaltet=True)
         self.cfg.setdefault("game_ats", "")
         self.cfg.setdefault("voice_vol", 100)
+        self.update_idletasks()
         self.restore_geometry()
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
         select_game(self.cfg.get("spiel", "ets2"))
         self.title(f"TruckDispo {VERSION} – {SPIEL['label']}")
         if not (Path(self.cfg[SPIEL["game"]]) / "def.scs").is_file():
@@ -1231,31 +1246,45 @@ class App(TelemetryMixin, tk.Tk):
         self.start.pack(side="left")
         self.livesearch(self.start, self.user_ports)
         self.ports = self.table(harbour, (("Startort", 320), ("Zielort", 320), ("Art", 260), ("Richtung", 160)))
-        pick = ttk.Frame(town, padding=6)
-        pick.pack(fill="x")
-        self.target = ttk.Combobox(pick, state="readonly", width=19)
-        self.dest = ttk.Combobox(pick, state="readonly", width=19)
-        self.trailer = ttk.Combobox(pick, state="readonly", width=21)
-        ttk.Label(pick, text="Startort").pack(side="left", padx=4)
-        self.target.pack(side="left")
-        ttk.Button(pick, text="📍", width=3, command=self.follow_live).pack(side="left", padx=(2, 8))
-        ttk.Label(pick, text="Zielort").pack(side="left", padx=4)
-        self.dest.pack(side="left")
-        ttk.Label(pick, text="Mein Anhänger").pack(side="left", padx=4)
-        self.trailer.pack(side="left")
-        self.target.bind("<<ComboboxSelected>>", lambda e: self.user_pick())
-        self.dest.bind("<<ComboboxSelected>>", lambda e: self.user_pick())
-        self.trailer.bind("<<ComboboxSelected>>", lambda e: self.user_show())
-        self.livesearch(self.target, self.user_pick)
-        self.livesearch(self.dest, self.user_pick)
-        pick2 = ttk.Frame(town, padding=(6, 0, 6, 6))
-        pick2.pack(fill="x")
+        columns = ttk.Frame(town, padding=6)
+        columns.pack(fill="both", expand=True)
+        columns.columnconfigure(0, weight=1, uniform="half")
+        columns.columnconfigure(1, weight=1, uniform="half")
+        columns.rowconfigure(0, weight=1)
+        left_col = ttk.LabelFrame(columns, text="Schnellsuche", padding=6)
+        right_col = ttk.LabelFrame(columns, text="Aktiver Auftrag / Live", padding=6)
+        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 3))
+        right_col.grid(row=0, column=1, sticky="nsew", padx=(3, 0))
+        search = ttk.Frame(left_col)
+        search.pack(fill="x", pady=(0, 5))
+        ttk.Label(search, text="Stadt nachschauen").pack(side="left", padx=(0, 5))
+        self.single_search = ttk.Combobox(search, width=20)
+        self.single_search.pack(side="left", fill="x", expand=True)
+        self.single_search.set("")
+        self.livesearch(self.single_search, self.user_show)
+        self.single_search.bind("<FocusIn>", lambda e: self.single_search.selection_range(0, "end"), add="+")
+        ttk.Button(search, text="✖", width=3, command=self.clear_search).pack(side="left", padx=3)
+        trailer_line = ttk.Frame(left_col)
+        trailer_line.pack(fill="x", pady=3)
+        ttk.Label(trailer_line, text="Mein Anhänger").pack(side="left", padx=(0, 5))
+        self.trailer = ttk.Combobox(trailer_line, state="readonly", width=21)
+        self.trailer.pack(side="left", fill="x", expand=True)
+        self.trailer.bind("<<ComboboxSelected>>", lambda e: self.select_manual_trailer())
         self.no_adr = tk.BooleanVar(value=False)
-        ttk.Checkbutton(pick2, text="Nur ohne ADR (Gefahrgut)", variable=self.no_adr, command=self.show).pack(side="left", padx=4)
+        ttk.Checkbutton(left_col, text="Nur ohne ADR (Gefahrgut)", variable=self.no_adr,
+                        command=self.show).pack(anchor="w", pady=4)
         self.info = tk.StringVar()
-        ttk.Label(pick2, textvariable=self.info).pack(side="left", padx=10)
-        self.cargo = self.table(town, (("Ampel", 140), ("Firma", 240), ("Ladung", 260), ("Anhänger", 420)))
-        self.cargo.bind("<Double-1>", self.company_info)
+        ttk.Label(left_col, textvariable=self.info, wraplength=440).pack(anchor="w")
+        self.tree = self.table(left_col, (("Ampel", 110), ("Firma", 200), ("Ladung", 190)))
+        self.tree.bind("<Double-1>", lambda e: self.company_info(e, self.tree))
+        self.route_label = tk.StringVar(value="Aktueller Standort: unbekannt")
+        ttk.Label(right_col, textvariable=self.route_label, font=("Segoe UI", 11, "bold"),
+                  wraplength=440).pack(anchor="w", pady=(0, 6))
+        self.job_tree = self.table(right_col, (("Station / Ampel", 130), ("Firma", 230), ("Ladung", 140)))
+        self.job_tree.bind("<Double-1>", lambda e: self.company_info(e, self.job_tree))
+        self.cargo = self.tree  # bestehende Schnittstelle für Farbschema
+        self.target = ttk.Combobox(town, state="readonly")
+        self.dest = ttk.Combobox(town, state="readonly")
         self.apply_colors()
 
     def apply_colors(self):
@@ -1265,7 +1294,8 @@ class App(TelemetryMixin, tk.Tk):
                                  ("Gelb", "#fff0a8", "black"),
                                  ("Rot", "#E69F00" if blind else "#ff0000", "black" if blind else "white"),
                                  ("Grau", "#dddddd", "black")):
-            self.cargo.tag_configure(tag, background=color, foreground=text, font=("Segoe UI", self.fontsize.get(), "bold"))
+            for tree in (self.tree, self.job_tree):
+                tree.tag_configure(tag, background=color, foreground=text, font=("Segoe UI", self.fontsize.get(), "bold"))
 
     def signal(self, color, mark="✔"):
         if color == "Grün":
@@ -1355,27 +1385,14 @@ class App(TelemetryMixin, tk.Tk):
         return tree
 
     def show_all(self):
-        """Jeder Ort mit Ladestelle; bei "Alle" auch Firmen ohne zugeordnete Abholfracht."""
-        body = None if self.trailer.get() == "Alle" else self.trailer.get()
-        places = spots = 0
-        depots = self.data.get("depots", {})
-        for city in sorted(depots, key=lambda c: dekey(clean_name(c, self.data["cities"].get(c, c)))):
-            rows = [r for r in port_loads(self.data, city, body, self.no_adr.get()) if r[0] == "Grün"]
-            places += bool(rows)
-            spots += len(rows)
-            name = clean_name(city, self.data["cities"].get(city, city))
-            for r in rows:
-                self.cargo.insert("", "end", values=(self.signal("Grün"), f"{name.upper()}  —  {r[1]}",
-                                                     "Ladung vorhanden", r[3]), tags=("Grün",))
-        self.info.set(f"{places} Orte, {spots} Ladestellen" if depots else "Bitte zuerst „Jetzt prüfen“")
+        self.info.set("Stadt nachschauen eingeben.")
 
-    def insert_city_block(self, city, body):
-        """Eine Stadt mit ihren Firmen; bei Rot die Zeile ✖ ROT plus die 3 nächsten grünen Ausweichorte dieser Stadt."""
+    def insert_city_block(self, city, body, tree=None):
+        tree = tree or self.tree
         rows = port_loads(self.data, city, body, self.no_adr.get())
         for color, firm, cargo, bodies, note in rows:
-            self.cargo.insert("", "end", values=(self.signal(color), firm,
-                                                 "Ladung vorhanden" if color == "Grün" else note, bodies),
-                              tags=(color,))
+            tree.insert("", "end", values=(self.signal(color), firm,
+                        "Ladung vorhanden" if color == "Grün" else note), tags=(color,))
         near = None
         if rows and rows[0][0] == "Rot":
             near = neighbors(self.data, city, body, no_adr=self.no_adr.get())
@@ -1383,41 +1400,55 @@ class App(TelemetryMixin, tk.Tk):
             for idx, (other, found, _km) in enumerate(near or [], 1):
                 name = clean_name(other, self.data["cities"].get(other, other))
                 for r in found:
-                    self.cargo.insert("", "end", values=(self.signal("Grün", "➔"), f"{labels[idx - 1]}  {name.upper()}  —  {r[1]}",
-                                                         "Ladung vorhanden", r[3]), tags=("Grün",))
+                    tree.insert("", "end", values=(self.signal("Grün", "➔"),
+                                f"{labels[idx - 1]} {name.upper()} — {r[1]}", "Ladung vorhanden"), tags=("Grün",))
         return rows, near
 
     def show(self):
-        self.cargo.delete(*self.cargo.get_children())
+        self.tree.delete(*self.tree.get_children())
         if self.trailer.get() and self.trailer.get() != self.cfg.get(SPIEL["trailer"]):
-            self.cfg[SPIEL["trailer"]] = self.trailer.get()  # Anhänger merken
+            self.cfg[SPIEL["trailer"]] = self.trailer.get()
             save(CONFIG, self.cfg)
-        if self.target.get() in ("Alle Orte", ""):
-            return self.show_all()
-        city = self.city_ids.get(self.target.get())
-        if not city:
-            self.info.set("Bitte eine Stadt wählen.")
-            return
-        body = None if self.trailer.get() == "Alle" else self.trailer.get()
-        dest_label = self.dest.get()
-        dest = self.city_ids.get(dest_label) if dest_label not in ("", "Kein Ziel") else None
-        if dest:  # Startort-Block, darunter Zielort-Block; jeder mit eigenen Firmen und Ausweichorten
-            self.cargo.insert("", "end", values=("(Startort)", self.target.get(), "", ""))
-            rows, near = self.insert_city_block(city, body)
-            self.cargo.insert("", "end", values=("(Zielort)", dest_label, "", ""))
-            self.insert_city_block(dest, body)
+        body = None if self.trailer.get() in ("", "Alle") else self.trailer.get()
+        city = self.city_ids.get(self.single_search.get().strip())
+        if city:
+            rows, near = self.insert_city_block(city, body, self.tree)
+            self.info.set("Ladungen, die du hier abholen kannst" if rows[0][0] == "Grün"
+                          else "Keine passende Firma hier; mögliche Ausweichorte:")
         else:
-            rows, near = self.insert_city_block(city, body)
-        if not rows:
-            self.info.set("Spieldaten fehlen - bitte „Jetzt prüfen“")
-            return
-        info = "Ladungen, die du hier abholen kannst"
-        if rows[0][0] == "Rot":
-            info = ("Für Nachbarstädte einmal „Jetzt prüfen“" if near is None else
-                    "Keine passende Firma hier – die 3 nächsten Städte (von ganz nah bis weiter weg):")
-        if self.data.get("errors"):
-            info += "  |  Achtung: Einlesen war unvollständig (siehe Log)"
-        self.info.set(info)
+            self.info.set("Stadt nachschauen eingeben." if not self.single_search.get().strip()
+                          else "Bitte eine gültige Stadt wählen.")
+        self.show_job() 
+
+    def select_manual_trailer(self):
+        self.manual_trailer = True
+        self.user_show()
+
+    def clear_search(self):
+        self.single_search.set("")
+        self.tree.delete(*self.tree.get_children())
+        self.info.set("Stadt nachschauen eingeben.")
+
+    def show_job(self):
+        self.job_tree.delete(*self.job_tree.get_children())
+        body = None if self.tel_trailer == "Alle" else self.tel_trailer
+        job = self.truck.get("job") if self.truck else None
+        cities = self.data.get("cities", {})
+        if job:
+            src, dst = job.get("src"), job.get("dst")
+            src_name = clean_name(src, cities.get(src, src or "unbekannt"))
+            dst_name = clean_name(dst, cities.get(dst, dst or "unbekannt"))
+            self.route_label.set(f"Auftrag: {src_name} → {dst_name}")
+            for title, city in (("(Startort)", src), ("(Zielort)", dst)):
+                self.job_tree.insert("", "end", values=(title, clean_name(city, cities.get(city, city or "?")), ""))
+                if city in cities:
+                    self.insert_city_block(city, body, self.job_tree)
+        else:
+            city = self.last_city if self.truck else None
+            name = clean_name(city, cities.get(city, city)) if city else "unbekannt"
+            self.route_label.set(f"Aktueller Standort: {name}")
+            if city in cities:
+                self.insert_city_block(city, body, self.job_tree)
 
     def show_ports(self):
         self.ports.delete(*self.ports.get_children())
@@ -1433,6 +1464,9 @@ class App(TelemetryMixin, tk.Tk):
         cities = d.get("cities", {})
         self.city_ids = {clean_name(k, n): k for k, n in cities.items()}
         self.target["values"] = ["Alle Orte", *sorted(self.city_ids, key=dekey)]
+        self.single_search["values"] = sorted(self.city_ids, key=dekey)
+        if self.single_search.get() not in self.city_ids:
+            self.single_search.set("")
         self.dest["values"] = ["Kein Ziel", *sorted(self.city_ids, key=dekey)]
         if self.dest.get() not in self.dest["values"]:
             self.dest.set("Kein Ziel")
@@ -1469,15 +1503,26 @@ class App(TelemetryMixin, tk.Tk):
         self.update_badge.configure(text=f"✔ Version {VERSION} ist aktuell" if ok else "")
 
     def restore_geometry(self):
-        """Fensterposition und -größe aus config.json, nur wenn sichtbar auf dem Bildschirm."""
-        m = re.fullmatch(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", str(self.cfg.get("window_geometry", "")))
+        """Gespeicherte Fensterposition nur auf einem aktiven Monitor wiederherstellen."""
+        m = re.fullmatch(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", str(self.cfg.get("win_geometry", "")))
         if not m:
             return
         w, h, x, y = map(int, m.groups())
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        if w < 400 or h < 300 or x + w < 80 or y + h < 80 or x > sw - 80 or y > sh - 80:
+        if w < 400 or h < 300 or w > 10000 or h > 10000:
             return
-        self.geometry(f"{w}x{h}+{x}+{y}")
+        if os.name != "nt":
+            return
+        try:
+            class POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+            user32 = ctypes.windll.user32
+            user32.MonitorFromPoint.argtypes = (POINT, ctypes.c_uint)
+            user32.MonitorFromPoint.restype = ctypes.c_void_p
+            if not user32.MonitorFromPoint(POINT(x, y), 0):
+                return
+            self.geometry(f"{w}x{h}{x:+d}{y:+d}")
+        except (AttributeError, OSError, ValueError):
+            return
 
     def offer_update(self):
         if getattr(self, "update_started", False) or getattr(self, "asking", False):
@@ -1505,6 +1550,8 @@ class App(TelemetryMixin, tk.Tk):
             self.game.set(SPIEL["code"])
             messagebox.showinfo("TruckDispo", "Bitte erst den laufenden Vorgang abwarten.")
             return
+        self.cfg["win_geometry"] = self.geometry()
+        save(CONFIG, self.cfg)
         self.stop_speaking()
         self.data_cache[SPIEL["code"]] = self.data  # aktuelle Spieldaten merken
         select_game(code)
@@ -1516,13 +1563,15 @@ class App(TelemetryMixin, tk.Tk):
         self.title(f"TruckDispo {VERSION} – {SPIEL['label']}")
         self.data = self.data_cache.get(code) or load(DATA, {})  # zuvor geladene Daten aus dem Speicher
         self.city_ids = {}
-        for tree in (self.ports, self.cargo):
+        for tree in (self.ports, self.tree, self.job_tree):
             tree.delete(*tree.get_children())
         for box in (self.start, self.target, self.dest, self.trailer):
             box["values"] = ()
             box.set("")
         self.info.set("")
         self.last_city = None
+        self.single_search.set("")
+        self.show_job()
         self.fill()
         if self.data.get("depots"):
             self.status.set(SPIEL["label"] + " geladen.")
@@ -1746,7 +1795,7 @@ class App(TelemetryMixin, tk.Tk):
         style.configure("Treeview", font=("Segoe UI", size, "bold"), rowheight=int(size * 2.7))
         for menu in (*self.menus, self.game_menu, self.channel_menu):
             menu.configure(font=("Segoe UI", size))
-        for box in (self.start, self.target, self.dest, self.trailer):
+        for box in (self.start, self.target, self.dest, self.trailer, self.single_search):
             box.configure(font=("Segoe UI", size))
         self.apply_colors()
 
@@ -1855,30 +1904,38 @@ class App(TelemetryMixin, tk.Tk):
         return self.spoken_city(city, label, body) if city else ""
 
     def announce(self, tab):
-        """Sagt kurz, was die Tabelle gerade zeigt."""
-        tree = self.ports if tab == 0 else self.cargo
-        rows = [tree.item(i)["values"] for i in tree.get_children()]
+        """Liest die Schnellsuche oder unabhängig davon den Live-Auftrag vor."""
         if tab == 0:
+            rows = [self.ports.item(i)["values"] for i in self.ports.get_children()]
             start = self.start.get() or "Alle"
-            n = len(rows)
             if start == "Alle":
+                n = len(rows)
                 text = "keine Verbindungen. " if n == 0 else "eine Verbindung. " if n == 1 else f"{n} Verbindungen. "
             else:
                 ziele = [str(r[1]) for r in rows[:10]]
-                text = (f"Von {start} geht es nach {', '.join(ziele)}." if ziele
-                        else f"Von {start} gibt es keine Verbindung.")
+                text = f"Von {start} geht es nach {', '.join(ziele)}." if ziele else f"Von {start} gibt es keine Verbindung."
         else:
-            start = self.target.get() or "Alle Orte"
-            dest = self.dest.get()
-            trailer_name = self.trailer.get() or "Alle"
-            body = None if trailer_name == "Alle" else trailer_name
-            if start == "Alle Orte":
-                text = f"Alle Orte. {count_text(start, rows)}"
+            body = None if self.trailer.get() in ("", "Alle") else self.trailer.get()
+            searched = self.single_search.get().strip()
+            if searched in self.city_ids:
+                text = self.city_speech(searched, body)
             else:
-                text = self.city_speech(start, body)
-                if dest not in ("", "Kein Ziel"):
-                    text += f"Dein Ziel ist {dest}. " + self.city_speech(dest, body)
-            text += "Für alle Anhänger." if trailer_name == "Alle" else f"Dein Anhänger ist {trailer_name}."
+                job = self.truck.get("job") if self.truck else None
+                if job:
+                    cities = self.data.get("cities", {})
+                    src, dst = job.get("src"), job.get("dst")
+                    a = clean_name(src, cities.get(src, src or "unbekannt"))
+                    b = clean_name(dst, cities.get(dst, dst or "unbekannt"))
+                    text = f"Dein aktueller Auftrag führt von {a} nach {b}. "
+                    if dst in cities:
+                        text += self.spoken_city(dst, b, body)
+                elif self.last_city and self.truck:
+                    city = self.last_city
+                    label = clean_name(city, self.data.get("cities", {}).get(city, city))
+                    text = f"Dein aktueller Standort ist {label}. " + self.spoken_city(city, label, body)
+                else:
+                    text = "Der aktuelle Standort ist noch nicht bekannt. "
+            text += "Für alle Anhänger." if body is None else f"Dein Anhänger ist {body}."
         self.speak(text)
 
     def user_show(self):
@@ -1922,7 +1979,7 @@ class App(TelemetryMixin, tk.Tk):
             self.toggle_tts()
 
         actions = {"help": lambda: self.settings(2), "check": lambda: self.job(refresh), "speech": speech,
-                   "ports": lambda: focus(0, self.start), "town": lambda: focus(1, self.target),
+                   "ports": lambda: focus(0, self.start), "town": lambda: focus(1, self.single_search),
                    "trailer": lambda: focus(1, self.trailer)}
         for sequence in self.bound:
             self.unbind_all(sequence)
@@ -1948,16 +2005,15 @@ class App(TelemetryMixin, tk.Tk):
         self.bind_keys()
 
     def destroy(self):
-        try:  # nur die Fenstergröße in die aktuelle config.json schreiben
-            cur = load(CONFIG, {})
-            cur["window_geometry"] = self.geometry()
-            save(CONFIG, cur)
+        try:
+            self.cfg["win_geometry"] = self.geometry()
+            save(CONFIG, self.cfg)
         except Exception as e:
-            log(f"Fenstergröße nicht gespeichert: {e}")
+            log(f"Fensterposition nicht gespeichert: {e}")
         if hasattr(self, "speaker"):
             self.stop_speaking()
         super().destroy()
-        os._exit(0)  # Prozess sofort beenden, damit das Fenster beim Klick auf X nicht hängt
+        os._exit(0)
 
 if __name__ == "__main__":
     if "--basis" in sys.argv:  # nur für build_setup.bat
