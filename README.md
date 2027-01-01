@@ -51,6 +51,8 @@ Esc
 	Laufende Sprachansage stoppen
 
 ⌨️ Wichtige Tasten im ProgrammIn Google Tabellen exportieren
+> **⏳ Hinweis zum Einlesen der Spieldaten:**  
+> Beim ersten Start ist die Basis-Karte bereits geladen. Wenn du wegen eigener DLCs, Map-Mods (z. B. ProMods) oder nach einem Spiel-Update auf **„Jetzt prüfen“** klickst, liest TruckDispo deine Spieldateien einmalig neu ein – das dauert je nach PC und Mods **ca. 2 bis 5 Minuten** (bitte in dieser Zeit nicht schließen, der Fortschritt läuft unten durch).
 
 📜 Hinweis & Lizenz
 
