@@ -12,6 +12,9 @@ try:  # In-Game-Overlay liegt in overlay.py neben dieser Datei
     import overlay
 except Exception:
     overlay = None
+OVERLAY_OUTDATED = False
+if overlay is not None and getattr(overlay, "OVERLAY_API", 0) != 2:  # veraltete overlay.py nicht laden
+    overlay, OVERLAY_OUTDATED = None, True
 
 # Windows-DPI-Awareness aktivieren, bevor Tk-Fenster erzeugt werden.
 if os.name == "nt":
@@ -20,7 +23,7 @@ if os.name == "nt":
     except Exception:
         pass
 
-VERSION = "6.2.1"
+VERSION = "6.3.9"
 DATA_FORMAT = 2  # 2 = Fährdaten mit Wasser-km; altes Format wird beim nächsten Prüfen neu gelesen
 APP = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "TruckListen"
 DATA, CONFIG, LOG = APP / "daten.json", APP / "config.json", APP / "truckliste.log"
@@ -485,7 +488,7 @@ WANTED = ("city", "cargo", "ferry", "company", "map_data")
 BLOCK = re.compile(r"\b(city_data|cargo_data|ferry_data|ferry_connection)\s*:\s*([\w.]+)\s*\{([^{}]{0,4000})\}")
 
 def field(body, key):
-    m = re.search(rf'\b{key}\s*:\s*"?([^"\r\n]*)', body)
+    m = re.search(rf'\b{key}\s*:\s*"?([^"\r\n]*)', str(body or ""))
     return m.group(1).strip() if m else ""
 
 def parse(out, status=lambda s: None):
@@ -561,7 +564,7 @@ ATS_TRAILERS = (  # US-Bezeichnungen, die in ATS anders heißen
 
 def trailer(token):
     """Deutscher Name oder None; interne Kürzel mit _ werden nie angezeigt."""
-    if token.startswith("_"):
+    if not isinstance(token, str) or token.startswith("_"):
         return None
     rules = (ATS_TRAILERS if SPIEL["code"] == "ats" else ()) + TRAILERS
     return next((name for rx, name in rules if re.search(rx, token.lower())), None)
@@ -743,7 +746,8 @@ GREEK_CYR = str.maketrans({
 
 def clean_name(key, raw):
     """Übersetzt griechische/kyrillische Orts- und Hafennamen in lesbare lateinische Schrift."""
-    text = (raw or key or "").strip()
+    key = key if isinstance(key, str) else ""
+    text = str(raw or key or "").strip()
     if key and key.lower() in LOCAL_NAMES:
         return LOCAL_NAMES[key.lower()]
     if text in LOCAL_NAMES:
@@ -753,7 +757,7 @@ def clean_name(key, raw):
     return text
 
 def kind_of(*names):
-    s = " ".join(names).lower()
+    s = " ".join(str(n) for n in names if n).lower()
     if re.search(r"tunnel|train|rail", s):
         return "Autozug (laut Name)"
     if re.search(r"river|danube", s):
@@ -762,7 +766,7 @@ def kind_of(*names):
 
 def dekey(text):
     """Deutsche Wörterbuch-Sortierung: ä wie a, ö wie o (Köln zwischen Kokkola und Koper)."""
-    text = text.lower().replace("ß", "ss").replace("ø", "o").replace("ł", "l").replace("æ", "ae")
+    text = str(text or "").lower().replace("ß", "ss").replace("ø", "o").replace("ł", "l").replace("æ", "ae")
     return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
 
 def port_city(d, port):
@@ -830,22 +834,29 @@ def ferry_options(d, src, dst, live_city=None):
         for cb, a, b in adj.get(src, []):
             if cb == dst:
                 take(a, b, auto_mode)
-    if not found:  # 3: Häfen im Umkreis von Start oder Live-Standort, die deutlich näher ans Ziel führen
+    if not found:  # 3: Gesamtstrecke Start-Hafen, Überfahrt, Ziel-Hafen; kürzeste Kombination gewinnt
+        def sea(a, b):  # Wasser-km der Überfahrt, sonst Schätzwert 150
+            return km.get(f"{a}|{b}", km.get(f"{b}|{a}")) or 150
+        best = None
         for origin in dict.fromkeys(c for c in (src, live_city) if c and c != dst):
             base = _gdist(d, origin, dst)
             if not base:
                 continue
-            radius = max(60.0, 0.25 * base)
             for start, links in adj.items():
                 gap = _gdist(d, origin, start)
-                if gap is None or gap > radius:
+                if gap is None or gap > 350:  # Umkreis: bis 350 Spiel-km um den Startpunkt
                     continue
                 for cb, a, b in links:
                     there = _gdist(d, cb, dst)
-                    if there is not None and there < 0.75 * base:
-                        take(a, b, auto_mode)
-            if found:
+                    if there is None or there >= 0.75 * base:
+                        continue
+                    total = gap + sea(a, b) + there
+                    if best is None or total < best[0]:
+                        best = (total, a, b)
+            if best:
                 break
+        if best:
+            take(best[1], best[2], auto_mode)
     rows = [(dist, clean_name(a, ports.get(a, a)), clean_name(b, ports.get(b, b)), mode)
             for ((a, b), mode), dist in ((item, km.get(f"{item[0][0]}|{item[0][1]}",
                                                         km.get(f"{item[0][1]}|{item[0][0]}")))
@@ -1044,15 +1055,27 @@ def speed_text(speed):
         return f"{abs(speed) * 2.23694:.0f} mph"
     return f"{abs(speed) * 3.6:.0f} km/h"
 
+def odo_text(odo):
+    """Kilometerstand wie im Spiel: km in ETS2, Meilen in ATS (Rohwert in km)."""
+    if not math.isfinite(odo) or odo < 0:
+        return ""
+    if SPIEL["code"] == "ats":
+        return f"{int(round(odo * 0.621371)):,} mi".replace(",", ".")
+    return f"{int(round(odo)):,} km".replace(",", ".")
+
 def parse_telemetry(b):
     if not b[0]:
         return None
     f = lambda o: struct.unpack_from("<f", b, o)[0]
+    s = lambda o, n: b[o:o + n].split(b"\0")[0].decode("ascii", "replace").strip()
     x, y, z = struct.unpack_from("<ddd", b, 2200)
+    odo, brand, name = f(1056), s(2364, 64), s(2492, 64)
     return {"game": struct.unpack_from("<I", b, 52)[0], "capacity": f(704), "speed": f(948), "fuel": f(1000),
             "range": f(1008), "fuel_ok": 0 <= f(1000) <= f(704) * 1.01 + 1 and f(704) > 0, "warning": f(704) > 0 and 0 < f(1000) <= f(704) and (f(1000) / f(704) < 0.15 or 0 < f(1008) < 150), "x": x, "y": y, "z": z,
             "heading": (1 - struct.unpack_from("<f", b, 2224)[0]) % 1 * 360,  # SDK: Orientierung als float32 nach der Position
-            "attached": bool(b[6080]), "body": b[7048:7112].split(b"\0")[0].decode("ascii", "replace"), "job": parse_job(b)}
+            "attached": bool(b[6080]), "body": b[7048:7112].split(b"\0")[0].decode("ascii", "replace"), "job": parse_job(b),
+            "truck_brand": brand, "truck_name": name, "truck": f"{brand} {name}".strip(),
+            "odometer": odo, "odo_text": odo_text(odo)}
 
 # Auftragsfelder im Shared Memory: Offsets am laufenden Spiel verifiziert (Local\SCSTelemetry).
 JOB_LAYOUT = {"cargo_id": (2556, 64), "city_dst_id": (2684, 64), "city_src_id": (2940, 64), "job_market": (3404, 32)}
@@ -1119,7 +1142,7 @@ class TelemetryMixin:
         self.tick_live()
 
     def tick_live(self):
-        self.live_job = self.after(1000, self.tick_live)
+        self.live_job = self.after(50, self.tick_live)
         if self.busy:  # während eines Scans keine Telemetrie-Zugriffe (der Termin bleibt erhalten)
             return
         try:
@@ -1127,8 +1150,8 @@ class TelemetryMixin:
             if t and t["game"] != {"ets2": 1, "ats": 2}[SPIEL["code"]]:
                 t = None
             self.apply_telemetry(t)
-        except (OSError, ValueError, struct.error) as e:
-            log(f"Telemetrie: {e}")
+        except Exception as e:  # Takt läuft weiter; Details stehen im Log
+            log(f"Telemetrie: {e!r}\n{traceback.format_exc()}")
 
     def apply_telemetry(self, t):
         self.truck = t
@@ -1143,7 +1166,11 @@ class TelemetryMixin:
             near = min(spots, key=spots.get, default=None)
             if near and spots[near] < 3000 ** 2:
                 self.live_city = near
-        if hasattr(self, "job_tree"):
+        job = (t or {}).get("job")
+        table_key = ((job["src"], job["dst"], job["cargo"]) if job else None, self.last_city, self.live_city,
+                     self.tel_trailer, self.no_adr.get(), id(self.data))
+        if hasattr(self, "job_tree") and table_key != getattr(self, "table_key", None):
+            self.table_key = table_key
             self.show_job()
         if not t:
             self.fuel_text.set("Live: warte auf das Spiel (gewähltes Spiel mit Plugin starten).")
@@ -1269,10 +1296,10 @@ class App(TelemetryMixin, tk.Tk):
         bar.pack(fill="x")
         self.check = ttk.Button(bar, text="Jetzt prüfen", command=lambda: self.job(refresh))
         self.check.pack(side="left", padx=3)
+        ttk.Button(bar, text="⚙ Einstellungen", command=self.settings).pack(side="left", padx=3)
         self.colorblind = tk.BooleanVar(value=bool(self.cfg.get("colorblind", False)))
         style.configure("TMenubutton", font=("Segoe UI", 11))
-        options = ttk.Menubutton(bar, text="Optionen ▾")
-        menu = tk.Menu(options, tearoff=0, font=("Segoe UI", 11))
+        menu = tk.Menu(self, tearoff=0, font=("Segoe UI", 11))
         menu.add_checkbutton(label="Rot-Grün-Schwäche (Blau/Orange)", variable=self.colorblind,
                              command=self.toggle_colorblind)
         self.fontsize = tk.IntVar(value=self.cfg.get("font_size") if self.cfg.get("font_size") in SIZES else 11)
@@ -1289,13 +1316,14 @@ class App(TelemetryMixin, tk.Tk):
             menu.add_command(label="Overlay-Einstellungen ...", command=self.overlay_settings)
         self.voice = tk.StringVar(value=self.cfg.get("tts_voice") if self.cfg.get("tts_voice") in VOICES else "female")
         self.speech_id = 0
+        self.ferry_key_cache, self.ferry_text_cache = None, ""
         voices = tk.Menu(menu, tearoff=0)
         for key, (label, _, _) in VOICES.items():
             voices.add_radiobutton(label=label, value=key, variable=self.voice, command=self.change_voice)
         menu.add_cascade(label="Stimme", menu=voices)
         menu.add_separator()
         menu.add_command(label="Alle Einstellungen ...", command=self.settings)
-        menu.add_command(label="Tastatur-Hilfe", command=lambda: self.settings(2))
+        menu.add_command(label="Tastatur-Hilfe", command=lambda: self.settings(3))
         self.menus = (menu, sizes, voices)
         menu.add_command(label="Log öffnen", command=self.open_log)
         self.game = tk.StringVar(value=SPIEL["code"])
@@ -1319,12 +1347,10 @@ class App(TelemetryMixin, tk.Tk):
         games.add_checkbutton(label="Live-GPS & Tank-Check (nur lokal)", variable=tk.BooleanVar(),
                               command=lambda: None)
         self.live_entry = games.index("end")
-        options["menu"] = menu
-        options.pack(side="left", padx=3)
         ttk.Button(bar, text="Update suchen", command=lambda: self.job(update)).pack(side="left", padx=3)
         self.update_badge = ttk.Label(bar, text="", font=("Segoe UI", 11, "bold"), foreground="#1b7a2e")
         self.update_badge.pack(side="left", padx=8)
-        ttk.Label(self, text="© 2026 " + AUTHOR, padding=(6, 0)).pack(side="bottom", anchor="e")
+        ttk.Label(self, text="© 2027 " + AUTHOR, padding=(6, 0)).pack(side="bottom", anchor="e")
         self.status = tk.StringVar(value="Bereit.")
         ttk.Label(self, textvariable=self.status, padding=6, wraplength=1060).pack(side="bottom", fill="x")
         self.progress = ttk.Progressbar(bar, mode="indeterminate", length=220)
@@ -1332,7 +1358,12 @@ class App(TelemetryMixin, tk.Tk):
         self.pages()
         self.apply_font()
         self.fill()
-        self.overlay = overlay.Overlay(self, log) if overlay else None
+        try:
+            self.speed_fmt = speed_text  # für den Fahrtenschreiber-Check im Overlay
+            self.overlay = overlay.Overlay(self, log) if overlay else None
+        except Exception as e:
+            log(f"Overlay nicht gestartet: {e!r}")
+            self.overlay = None
         self.shortcuts()
         self.after(100, self.poll)
         self.after(1500, self.background_check)
@@ -1769,7 +1800,12 @@ class App(TelemetryMixin, tk.Tk):
 
     def report_callback_exception(self, exc, value, tb):
         log("".join(traceback.format_exception(exc, value, tb)))
-        messagebox.showerror("TruckDispo", f"Fehler: {value} (Details im Log)")
+        if time.time() - getattr(self, "last_error_popup", 0) < 60:  # im Takt nicht jedes Mal ein Fenster
+            return
+        self.last_error_popup = time.time()
+        frames = traceback.extract_tb(tb)
+        where = f" ({frames[-1].name}, Zeile {frames[-1].lineno})" if frames else ""
+        messagebox.showerror("TruckDispo", f"Fehler: {value}{where} (Details im Log)")
 
     def open_log(self):
         log("")
@@ -1782,8 +1818,10 @@ class App(TelemetryMixin, tk.Tk):
             old.destroy()
         win = self.settings_window = tk.Toplevel(self)
         win.title("Einstellungen")
-        win.transient(self)
-        nav = tk.Listbox(win, exportselection=False, width=22, height=10, font=("Segoe UI", self.fontsize.get()))
+        win.resizable(True, True)  # echtes Windows-Fenster: Minimieren, Maximieren, Schließen, frei vergrößerbar
+        win.geometry("1060x620")
+        win.minsize(820, 560)
+        nav = tk.Listbox(win, exportselection=False, width=26, height=6, font=("Segoe UI", self.fontsize.get()))
         nav.pack(side="left", fill="y", padx=8, pady=8)
         holder = ttk.Frame(win, padding=12)
         holder.pack(side="left", fill="both", expand=True)
@@ -1795,39 +1833,74 @@ class App(TelemetryMixin, tk.Tk):
             for row, (key, label) in enumerate((("game", "ETS2-Ordner:"), ("game_ats", "ATS-Ordner:"))):
                 ttk.Label(f, text=label).grid(row=row * 2, column=0, sticky="w", pady=(4, 0))
                 ttk.Entry(f, textvariable=variables[key], width=55).grid(row=row * 2 + 1, column=0, sticky="ew")
+
                 def browse(k=key):
                     chosen = filedialog.askdirectory(parent=win)
                     if chosen:
                         variables[k].set(chosen)
                 ttk.Button(f, text="...", width=4, command=browse).grid(row=row * 2 + 1, column=1, padx=6)
+
             def ok():
                 self.cfg["game"] = variables["game"].get().strip()
                 self.cfg["game_ats"] = variables["game_ats"].get().strip()
                 save(CONFIG, self.cfg)
                 win.destroy()
             ttk.Button(f, text="Speichern", command=ok).grid(row=4, column=0, sticky="w", pady=12)
+            ttk.Label(f, text="Update-Kanal").grid(row=5, column=0, sticky="w", pady=(8, 0))
+            for i, (key, label) in enumerate(CHANNELS.items()):
+                ttk.Radiobutton(f, text=label, value=key, variable=self.channel,
+                                command=self.change_channel).grid(row=6 + i, column=0, sticky="w", padx=16)
+            live_text = tk.StringVar()
+
+            def live_status():
+                live_text.set("Live-Telemetrie: " + ("an (Plugin im Spiel aktiv)" if self.live.get() else "aus"))
+
+            def toggle_and_show():
+                self.toggle_live()
+                live_status()
+            live_status()
+            ttk.Checkbutton(f, text="Live-Telemetrie (nur lokal)", variable=self.live,
+                            command=toggle_and_show).grid(row=8, column=0, sticky="w", pady=(12, 0))
+            ttk.Label(f, textvariable=live_text).grid(row=9, column=0, sticky="w")
 
         def access(f):
             ttk.Checkbutton(f, text="Rot-Grün-Schwäche (Blau/Orange)", variable=self.colorblind,
                             command=self.toggle_colorblind).pack(anchor="w", pady=4)
-            ttk.Label(f, text="Schriftgröße").pack(anchor="w", pady=(8, 0))
+            ttk.Label(f, text="Schriftgröße").pack(anchor="w", pady=(12, 0))
             for size, label in SIZES.items():
                 ttk.Radiobutton(f, text=label, value=size, variable=self.fontsize,
                                 command=self.change_font).pack(anchor="w", padx=16)
+            ttk.Label(f, wraplength=460, justify="left",
+                      text="Bei Rot-Grün-Schwäche erscheinen Ampel und Hinweise in Blau und Orange statt in Rot und Grün."
+                      ).pack(anchor="w", pady=12)
+
+        def overlay_page(f):
+            if self.overlay:
+                self.overlay.build_page(f)
+            else:
+                ttk.Label(f, wraplength=460, justify="left",
+                          text="Bitte die aktuelle overlay.py aus dem Setup verwenden.").pack(anchor="w")
+
+        def voice_keys(f):
             ttk.Checkbutton(f, text="Ergebnis vorlesen (Sprachausgabe)", variable=self.tts,
-                            command=self.toggle_tts).pack(anchor="w", pady=8)
+                            command=self.toggle_tts).pack(anchor="w", pady=4)
+            ttk.Label(f, text="Stimme").pack(anchor="w", pady=(10, 0))
             for key, (label, _, _) in VOICES.items():
                 ttk.Radiobutton(f, text=label, value=key, variable=self.voice,
                                 command=self.change_voice).pack(anchor="w", padx=16)
-            ttk.Label(f, text="Stimme & Sprache – Lautstärke").pack(anchor="w", pady=(10, 0))
-            volume = tk.IntVar(value=max(0, min(100, int(self.cfg.get("voice_vol", 100)))))
+            ttk.Label(f, text="Lautstärke").pack(anchor="w", pady=(10, 0))
+            volume = tk.DoubleVar(value=max(0, min(100, int(self.cfg.get("voice_vol", 100)))))
+
             def set_volume(value):
                 self.cfg["voice_vol"] = max(0, min(100, int(float(value))))
                 save(CONFIG, self.cfg)
-            ttk.Scale(f, from_=0, to=100, variable=volume, command=set_volume, orient="horizontal").pack(fill="x", pady=4)
-            ttk.Label(f, textvariable=tk.StringVar(value="0                         50                         100")).pack(anchor="w")
-            ttk.Label(f, wraplength=460, text="Katja und Conrad brauchen Internet (der vorgelesene Text geht an "
-                      "Microsoft). Ohne Internet liest eine Windows-Stimme.").pack(anchor="w", pady=6)
+            ttk.Scale(f, from_=0, to=100, variable=volume, command=set_volume,
+                      orient="horizontal", length=320).pack(anchor="w", pady=4)
+            ttk.Label(f, wraplength=460, justify="left",
+                      text="Katja und Conrad brauchen Internet (der vorgelesene Text geht an Microsoft). "
+                           "Ohne Internet liest eine Windows-Stimme.").pack(anchor="w", pady=6)
+            ttk.Separator(f).pack(fill="x", pady=8)
+            helping(f)
 
         def helping(f):
             table = ttk.Frame(f)
@@ -1873,11 +1946,14 @@ class App(TelemetryMixin, tk.Tk):
                 refresh_keys()
 
             ttk.Button(f, text="Standard-Tasten wiederherstellen", command=reset).pack(anchor="w")
+            ttk.Label(f, text="F8: In-Game-Overlay ein/aus (auch während des Spiels)").pack(anchor="w")
+            ttk.Label(f, text="F9: Overlay-Einstellungen öffnen (auch während des Spiels)").pack(anchor="w")
             ttk.Button(f, text="Log öffnen", command=self.open_log).pack(anchor="w", pady=10)
             ttk.Label(f, wraplength=460, justify="left", text="Liest ausschließlich lokal installierte Spieldateien von Euro Truck Simulator 2 und American Truck Simulator aus. Live-Telemetrie: scs-telemetry 1.12.1, RenCloud, MIT-Lizenz, Copyright (c) 2014 Hans (Lizenztext liegt im Programmordner).").pack(anchor="w", pady=4)
-            ttk.Label(f, text=f"TruckDispo {VERSION}\n© 2026 {AUTHOR}").pack(anchor="w")
+            ttk.Label(f, text=f"TruckDispo {VERSION}\n© 2027 {AUTHOR}").pack(anchor="w")
 
-        pages = (("Spiel & Ordner", folders), ("Barrierefreiheit", access), ("Bedienung & Hilfe", helping))
+        pages = (("Spiel & Ordner", folders), ("Anzeige & Barrierefreiheit", access),
+                 ("In-Game-Overlay", overlay_page), ("Sprache & Tasten", voice_keys))
 
         def show_page(event=None):
             if not nav.curselection():
@@ -1895,6 +1971,7 @@ class App(TelemetryMixin, tk.Tk):
         nav.focus_set()
         win.wait_visibility()
         win.grab_set()
+        return win
 
     def apply_font(self):
         size = self.fontsize.get()
@@ -2050,24 +2127,43 @@ class App(TelemetryMixin, tk.Tk):
             return ""
         _km, start, end, mode = options[0]
         if mode != "aktiv":
-            return f"Optional wäre auch eine Fähre möglich, zum Beispiel von {start} nach {end}. "
+            return f"Als Alternative gäbe es auch eine Fähre von {start} nach {end}. "
         here = clean_name(live, self.data.get("cities", {}).get(live, live)) if live else ""
         if here and here.lower() in start.lower():
             return f"Du bist am Hafen {start}. Mit der Fähre nach {end} kommst du dem Ziel ein Stück näher. "
-        return f"Dafür ist eine Fähre nötig, von {start} nach {end}. "
+        return f"Dafür brauchst du eine Fähre von {start} nach {end}. "
 
     def overlay_data(self):
-        """Werte für das In-Game-Overlay, nur Lesen: Auftrag, Ampel, Tank, Tempo."""
+        """Immer vollständige Werte fürs Overlay, auch wenn einzelne Teile fehlen."""
+        out = {"title": "Kein Auftrag", "light": None, "light_text": "Kein Ziel gewählt",
+               "truck": "🚛 Telemetrie aus", "tank": "Telemetrie aus", "fuel": "Telemetrie aus",
+               "speed": "", "ferry": "", "warn": False}
+        try:
+            out.update(self._overlay_data())
+        except Exception as e:
+            log(f"Overlay-Daten: {e!r}")
+        out["fuel"] = out.get("tank") or ""
+        return out
+
+    def _overlay_data(self):
+        """Werte für das In-Game-Overlay, nur Lesen: Auftrag, Ampel, LKW, Tank, Tempo, Fähre."""
         cities = self.data.get("cities", {})
         body = None if self.tel_trailer == "Alle" else self.tel_trailer
         job = self.truck.get("job") if self.truck else None
         out = {"title": "Kein Auftrag", "light": None, "light_text": "Kein Ziel gewählt",
-               "fuel": "Warte auf das Spiel" if self.live.get() else "Telemetrie aus", "warn": False}
+               "truck": "🚛 Telemetrie aus", "tank": "Warte auf das Spiel" if self.live.get() else "Telemetrie aus",
+               "speed": "", "ferry": "", "warn": False}
         target = None
         if job and job.get("dst") in cities:
             target = job["dst"]
-            src = clean_name(job.get("src"), cities.get(job.get("src"), job.get("src") or "?"))
+            src_id = job.get("src") or ""
+            src = clean_name(src_id, cities.get(src_id, src_id or "?"))
             out["title"] = f"{src} → {clean_name(target, cities[target])}"
+            key = (src_id, target, self.live_city or self.last_city, id(self.data))
+            if self.ferry_key_cache != key:  # Fährsuche nur bei Änderung, nicht bei jedem Takt
+                self.ferry_key_cache = key
+                self.ferry_text_cache = self._ferry_line(src_id, target)
+            out["ferry"] = self.ferry_text_cache
         else:
             name = self.single_search.get().strip()
             target = getattr(self, "city_ids", {}).get(name)
@@ -2077,9 +2173,19 @@ class App(TelemetryMixin, tk.Tk):
             out.update(self._overlay_light(target, body))
         if self.truck:
             t = self.truck
-            out["fuel"] = f"⛽ {t['fuel']:.0f} von {t['capacity']:.0f} l · {t['range']:.0f} km · {speed_text(t['speed'])}"
+            out["truck"] = f"🚛 {t['truck'] or 'Unbekannter LKW'}" + (f" · {t['odo_text']}" if t["odo_text"] else "")
+            out["tank"] = f"⛽ {t['fuel']:.0f} von {t['capacity']:.0f} l · {t['range']:.0f} km"
+            out["speed"] = speed_text(t["speed"])
             out["warn"] = bool(t["warning"])
         return out
+
+    def _ferry_line(self, src, dst):
+        """Fähre nur, wenn sie wirklich nötig ist (Modus aktiv)."""
+        options = ferry_options(self.data, src, dst, self.live_city or self.last_city)
+        if not options or options[0][3] != "aktiv":
+            return ""
+        _km, start, end, _mode = options[0]
+        return f"⛴ {start} → {end}"
 
     def _overlay_light(self, city, body):
         """Ampel zur Zielstadt; Ergebnis wird gemerkt, bis sich Auswahl, Anhänger oder Daten ändern."""
@@ -2106,14 +2212,12 @@ class App(TelemetryMixin, tk.Tk):
         save(CONFIG, self.cfg)
 
     def toggle_overlay(self):
-        overlay_obj = getattr(self, "overlay", None)
-        if overlay_obj:
-            overlay_obj.set_visible(self.overlay_on.get())
+        if getattr(self, "overlay", None):
+            self.overlay.set_visible(self.overlay_on.get())
 
     def overlay_settings(self):
-        overlay_obj = getattr(self, "overlay", None)
-        if overlay_obj:
-            overlay_obj.open_settings()
+        if getattr(self, "overlay", None):
+            self.overlay.open_settings()
 
     def user_show(self):
         self.show()
@@ -2138,6 +2242,10 @@ class App(TelemetryMixin, tk.Tk):
         self.bound = []
         self.bind_keys()
         self.bind_all("<Escape>", lambda e: self.stop_speaking(), add="+")
+        self.bind_all("<Key-F8>", lambda e: self.overlay.toggle()
+                      if getattr(self, "overlay", None) and not self.overlay.hotkey else None, add="+")
+        self.bind_all("<Key-F9>", lambda e: self.overlay.open_settings()
+                      if getattr(self, "overlay", None) and not self.overlay.hotkey_f9 else None, add="+")
         if self.data:
             self.status.set(f"Bereit. ({key_text(self.keys['help'])} = Tastatur-Hilfe)")
 
@@ -2150,7 +2258,7 @@ class App(TelemetryMixin, tk.Tk):
             self.tts.set(not self.tts.get())
             self.toggle_tts()
 
-        actions = {"help": lambda: self.settings(2), "check": lambda: self.job(refresh), "speech": speech,
+        actions = {"help": lambda: self.settings(3), "check": lambda: self.job(refresh), "speech": speech,
                    "town": lambda: focus(self.single_search),
                    "trailer": lambda: focus(self.trailer)}
         for sequence in self.bound:
@@ -2158,7 +2266,7 @@ class App(TelemetryMixin, tk.Tk):
         self.bound = []
         for action, sequence in self.keys.items():
             variants = [sequence]
-            letter = re.search(r"Key-([a-z])>$", sequence)
+            letter = re.search(r"Key-([a-z])>$", str(sequence))
             if letter and "Shift" not in sequence:  # auch bei Feststelltaste
                 variants.append(sequence[:-2] + letter[1].upper() + ">")
             for variant in variants:
@@ -2178,15 +2286,29 @@ class App(TelemetryMixin, tk.Tk):
 
     def destroy(self):
         try:
-            self.cfg["win_geometry"] = self.geometry()
-            self.cfg["win_zoomed"] = self.state() == "zoomed"
-            save(CONFIG, self.cfg)
-        except Exception as e:
-            log(f"Fensterposition nicht gespeichert: {e}")
-        if hasattr(self, "speaker"):
-            self.stop_speaking()
-        super().destroy()
-        os._exit(0)
+            try:
+                getattr(getattr(self, "overlay", None), "close", lambda: None)()
+            except Exception as e:
+                log(f"Overlay beim Beenden: {e!r}")
+            try:
+                win = getattr(self, "settings_window", None)
+                if win is not None and win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+            try:
+                self.cfg["win_geometry"] = self.geometry()
+                self.cfg["win_zoomed"] = self.state() == "zoomed"
+                save(CONFIG, self.cfg)
+            except Exception as e:
+                log(f"Fensterposition nicht gespeichert: {e}")
+            if hasattr(self, "speaker"):
+                self.stop_speaking()
+            super().destroy()
+        except Exception:
+            pass
+        finally:
+            os._exit(0)
 
 if __name__ == "__main__":
     if "--basis" in sys.argv:  # nur für build_setup.bat
@@ -2214,7 +2336,7 @@ if __name__ == "__main__":
                 print("Nehme die vorhandene Liste. Der Tester liest beim ersten Start selbst ein.")
         num = tuple(int(x) for x in VERSION.split(".")) + (0,)
         strings = {"CompanyName": AUTHOR, "FileDescription": "TruckDispo", "ProductName": "TruckDispo",
-                   "LegalCopyright": "© 2026 " + AUTHOR, "FileVersion": VERSION, "ProductVersion": VERSION}
+                   "LegalCopyright": "© 2027 " + AUTHOR, "FileVersion": VERSION, "ProductVersion": VERSION}
         table = ", ".join(f"StringStruct({k!r}, {v!r})" for k, v in strings.items())
         Path("version_info.txt").write_text(
             f"VSVersionInfo(ffi=FixedFileInfo(filevers={num}, prodvers={num}), kids=[StringFileInfo("
@@ -2224,7 +2346,27 @@ if __name__ == "__main__":
         basis_out.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         sys.exit(0)
     if "--selftest" in sys.argv:
+        buf = bytearray(7112)
+        buf[0] = 1
+        struct.pack_into("<f", buf, 1056, 105051.4)
+        buf[2364:2364 + 7] = b"Renault"
+        buf[2492:2492 + 1] = b"T"
+        select_game("ets2")
+        t = parse_telemetry(bytes(buf))
+        assert t["truck"] == "Renault T", t["truck"]
+        assert t["odo_text"] == "105.051 km", t["odo_text"]
+        select_game("ats")
+        t = parse_telemetry(bytes(buf))
+        assert t["odo_text"] == f"{round(105051.4 * 0.621371):,} mi".replace(",", "."), t["odo_text"]
+        select_game("ets2")
+        assert overlay is not None, "overlay.py nicht ladbar"
+        assert overlay.clean_time("8:5") is None and overlay.clean_time("18:30") == "18:30"
+        assert overlay.spoken_time("18:30") == "18 Uhr 30" and overlay.spoken_time("18:00") == "18 Uhr"
+        assert overlay.frame_problems([("50 km/h", "#fff")], ["50 km/h"], "50 km/h") == []
+        assert overlay.frame_problems([("50 km/h", "#fff")], ["40 km/h"], "50 km/h")  # Abweichung erkannt
+        assert overlay.frame_problems([("Auftrag", "#fff")], ["Auftrag"], "50 km/h")  # fehlendes Tempo erkannt
         tk.Tk().destroy()
+        print("Selbsttest OK")
         sys.exit(0)
     if os.name == "nt":
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
