@@ -20,6 +20,7 @@ OVERLAY_API = 2  # wird von truckliste.py geprüft: veraltete overlay.py wird ni
 IS_WIN = os.name == "nt"
 BG, FG, GREY = "#1b1b1f", "#f2f2f2", "#9a9aa3"
 GREEN, RED, ORANGE = "#5fd17a", "#ff6b6b", "#ffb347"
+BLUE, ORANGE_BLIND = "#38BDF8", "#FB923C"  # Rot-Grün-Schwäche
 BLOCKS = {"auftrag": "Auftrag (Start → Ziel)",
           "ampel": "Ziel-Ampel & Anschlussfirma",
           "lkw": "Mein LKW & Kilometerstand",
@@ -33,10 +34,31 @@ DRINK_LABELS = {0: "Aus", 45: "45 Min.", 60: "60 Min.", 90: "90 Min."}
 HOTKEY_ID, VK_F8, WM_HOTKEY = 0x5454, 0x77, 0x0312
 HOTKEY_F9_ID, VK_F9 = 0x5455, 0x78
 SAMPLE = {"title": "Stadt A → Stadt B", "light": "Grün",
-          "light_text": "GRÜN · Beispiel GmbH (+2)", "truck": "🚛 Renault T · 105.051 km",
-          "tank": "⛽ 320 von 400 l · 610 km", "speed": "82 km/h",
-          "ferry": "⛴ Hafen A → Hafen B", "warn": False}
+          "light_text": "GRÜN · Beispiel (+2)", "truck": "🚛 Renault T · 105k km",
+          "tank": "⛽ 320/400 l · 610 km", "speed": "82 km/h",
+          "ferry": "⛴ A → B", "warn": False}
 
+
+def add_eta(text, now):
+    """Hängt die reale Ankunftszeit hinter die Restzeit: '⏱ 48 Min.' -> '⏱ 48 Min. (15:30)'."""
+    m = re.search(r"⏱ ([^·]+?)\s*$", text)
+    if not m:
+        return text
+    rl = m.group(1).strip()
+    secs = sum(int(n) * {"Std": 3600, "Min": 60, "Sek": 1}[u] for n, u in re.findall(r"(\d+)\s*(Std|Min|Sek)", rl))
+    if not secs:
+        return text
+    eta = now + datetime.timedelta(seconds=secs)
+    return text[:m.start()] + f"⏱ {rl} ({eta:%H:%M})"
+
+def rl_text(sec):
+    """Restzeit kompakt: '48 Min.', '38 Sek.', '1 Std. 25 Min.'."""
+    sec = round(sec)
+    if sec < 60:
+        return f"{sec} Sek."
+    if sec < 3600:
+        return f"{max(1, round(sec / 60))} Min."
+    return f"{sec // 3600} Std. {(sec % 3600) // 60} Min."
 
 def clean_time(text):
     """HH:MM aus der Eingabe, sonst None."""
@@ -259,15 +281,49 @@ class Overlay:
         self.drag = None
 
     # ---------- Inhalt ----------
+    def _colorblind(self):
+        var = getattr(self.app, "colorblind", None)
+        try:
+            return bool(var.get()) if var is not None else False
+        except Exception:
+            return False
+
     def _items(self, d, now):
         on = self._blocks()
         items = []
+        blind = self._colorblind()
         if on["auftrag"]:
-            items.append((d.get("title") or "", FG))
+            title = d.get("title") or ""
+            nd = float((getattr(self.app, "truck", None) or {}).get("nav_dist") or 0)
+            if nd > 0:  # reale Restzeit: Kilometer (ohne Seeweg) * 2,8 s
+                nd_km = nd / 1000.0
+                sw_var = getattr(self.app, "tour_seeweg", None)
+                try:
+                    sw = float(sw_var.get() or 0) if sw_var is not None else 0.0
+                except ValueError:
+                    sw = 0.0
+                prev = getattr(self, "_prev_nd_km", None)
+                if prev is not None and sw > 0 and prev - nd_km >= 35.0:  # Fähre benutzt: Sprung vom Seeweg abziehen
+                    sw = max(0.0, sw - (prev - nd_km))
+                    if sw_var is not None:
+                        sw_var.set(f"{sw:.0f}")
+                self._prev_nd_km = nd_km
+                eff_km = nd_km - sw if sw > 0 and nd_km > sw else nd_km
+                rl_sec = eff_km * 2.8
+                title = re.sub(r"\s*·?\s*⏱ [^·]*$", "", title)
+                eta = now + datetime.timedelta(seconds=rl_sec)
+                km_txt = f"{int(round(eff_km)):,}".replace(",", ".") + " km"
+                title += f" · {km_txt} · ⏱ {rl_text(rl_sec)} ({eta:%H:%M})"
+            items.append((title, FG))
         if on["ampel"]:
             light = d.get("light")
-            fg = GREEN if light == "Grün" else RED if light == "Rot" else GREY
-            items.append((d.get("light_text") or "", fg))
+            txt = d.get("light_text") or ""
+            if blind:
+                txt = txt.replace("GRÜN", "BLAU").replace("ROT", "ORANGE")
+                fg = BLUE if light == "Grün" else ORANGE_BLIND if light == "Rot" else GREY
+            else:
+                fg = GREEN if light == "Grün" else RED if light == "Rot" else GREY
+            items.append((txt, fg))
         if on["lkw"]:
             items.append((d.get("truck") or "", FG))
         if on["tank"]:
@@ -339,7 +395,7 @@ class Overlay:
                 return
         except tk.TclError:
             return
-        self._fill(self.pv, self._items(SAMPLE, datetime.datetime.now()), self._form(), self._font())
+        self._fill(self.pv, self._items(SAMPLE, datetime.datetime.now()), self._form(), 9)
 
     # ---------- Erinnerungen ----------
     def _tick(self):
@@ -468,7 +524,14 @@ class Overlay:
 
     # ---------- Direkt-Bedienung & Einstellungen ----------
     def open_settings(self):
-        """Overlay-Einstellungen im Vordergrund, auch über dem laufenden Spiel."""
+        """Overlay-Einstellungen im Vordergrund, auch über dem laufenden Spiel. Erneuter Aufruf schließt sie."""
+        old = getattr(self.app, "settings_window", None)
+        try:
+            if old is not None and old.winfo_exists():
+                old.destroy()
+                return
+        except tk.TclError:
+            pass
         win = self.app.settings(2)
         if win is None:
             return
@@ -578,6 +641,7 @@ class Overlay:
         self.drink_box.set(DRINK_LABELS[self.drink])
         self.drink_box.pack(side="left", padx=6)
         self.drink_box.bind("<<ComboboxSelected>>", self._drink_picked)
+        self.drink_box.bind("<KeyPress>", lambda e: "break" if e.char and e.char.isprintable() else None, add="+")  # kein Piepton
         ttk.Label(reminders, wraplength=330, justify="left",
                   text="Feierabend leer = aus. Beide Erinnerungen starten bei jedem Programmstart auf Aus "
                        "und bleiben danach bis zum Ausschalten aktiv.").pack(anchor="w", pady=(6, 0))

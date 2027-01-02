@@ -27,6 +27,9 @@ VERSION = "6.3.9"
 DATA_FORMAT = 2  # 2 = Fährdaten mit Wasser-km; altes Format wird beim nächsten Prüfen neu gelesen
 APP = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "TruckListen"
 DATA, CONFIG, LOG = APP / "daten.json", APP / "config.json", APP / "truckliste.log"
+# Fehlersuche-Logbuch: nur zum Fehler finden. Nach der Fehlersuche DIAG_ON = False setzen (oder Zeile löschen).
+DIAG_ON = True
+DIAG_FILE = (Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent) / "fehlersuche.txt"  # neben dem Programm
 GAMES = {
     "ets2": {"code": "ets2", "label": "ETS2", "folder": "Euro Truck Simulator 2", "appid": "227300",
              "file": "daten.json", "game": "game", "stamp": "stempel", "trailer": "trailer"},
@@ -46,6 +49,14 @@ def log(text):
     APP.mkdir(parents=True, exist_ok=True)
     with LOG.open("a", encoding="utf-8") as f:
         f.write(str(text).rstrip() + "\n")
+
+def diag(text):
+    """Schreibt nur Fehlersuche-Zeilen in fehlersuche.txt (siehe DIAG_ON)."""
+    if not DIAG_ON:
+        return
+    DIAG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with DIAG_FILE.open("a", encoding="utf-8") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + str(text).rstrip() + "\n")
 
 def load(path, default):
     try:
@@ -744,17 +755,433 @@ GREEK_CYR = str.maketrans({
     "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "ju", "я": "ja",
 })
 
-def clean_name(key, raw):
-    """Übersetzt griechische/kyrillische Orts- und Hafennamen in lesbare lateinische Schrift."""
+def no_typing_beep(widget):
+    """Readonly-Auswahlfelder: Buchstaben-Tasten ohne Treffer quittiert Windows sonst mit einem Piepton."""
+    widget.bind("<KeyPress>", lambda e: "break" if e.char and e.char.isprintable() else None, add="+")
+
+GERMAN_NAMES = {
+    'aberdeen': 'Aberdeen',
+    'ancona': 'Ancona',
+    'arvidsjaur': 'Arvidsjaur',
+    'bari': 'Bari',
+    'bern': 'Bern',
+    'birmingham': 'Birmingham',
+    'bologna': 'Bologna',
+    'budapest': 'Budapest',
+    'cagliari': 'Cagliari',
+    'cambridge': 'Cambridge',
+    'cardiff': 'Cardiff',
+    'carlisle': 'Carlisle',
+    'catania': 'Catania',
+    'edinburgh': 'Edinburgh',
+    'europoort': 'Europoort',
+    'felixstowe': 'Felixstowe',
+    'fier': 'Fier',
+    'glasgow': 'Glasgow',
+    'grimsby': 'Grimsby',
+    'harwich': 'Harwich',
+    'hull': 'Hull',
+    'ijmuiden': 'IJmuiden',
+    'ioannina': 'Ioannina',
+    'karakaj': 'Karakadsch',
+    'kavala': 'Kavala',
+    'kunda': 'Kunda',
+    'lacq': 'Lacq',
+    'lamia': 'Lamia',
+    'larissa': 'Larissa',
+    'liverpool': 'Liverpool',
+    'london': 'London',
+    'lublin': 'Lublin',
+    'luga': 'Luga',
+    'manchester': 'Manchester',
+    'messina': 'Messina',
+    'metz': 'Metz',
+    'palermo': 'Palermo',
+    'parnu': 'Pärnu',
+    'pernik': 'Pernik',
+    'plymouth': 'Plymouth',
+    'sheffield': 'Sheffield',
+    'sosnovy_bor': 'Sosnowy Bor',
+    'southampton': 'Southampton',
+    'swansea': 'Swansea',
+    'trikala': 'Trikala',
+    'vik': 'Vík',
+    'a_coruna': 'A Coruña',
+    'alban': 'Saint-Alban-du-Rhône',
+    'alesund': 'Ålesund',
+    'alta': 'Alta',
+    'akureyri': 'Akureyri',
+    'athens': 'Athen',
+    'argostoli': 'Argostoli',
+    'banja_luka': 'Banja Luka',
+    'beograd': 'Belgrad',
+    'bihac': 'Bihać',
+    'bitola': 'Bitola',
+    'bijelo_polje': 'Bijelo Polje',
+    'bucuresti': 'Bukarest',
+    'bialystok': 'Białystok',
+    'bystrica': 'Banská Bystrica',
+    'calarasi': 'Călărași',
+    'clermont': 'Clermont-Ferrand',
+    'constanta': 'Konstanza',
+    'cordoba': 'Córdoba',
+    'corticadas': 'Cortiçadas de Lavre',
+    'daugavpils': 'Dünaburg',
+    'durres': 'Durrës',
+    'dusseldorf': 'Düsseldorf',
+    'egilsstadir': 'Egilsstaðir',
+    'evora': 'Évora',
+    'firenze': 'Florenz',
+    'frankfurt': 'Frankfurt am Main',
+    'gdansk': 'Danzig',
+    'gdyne': 'Gdingen',
+    'geneve': 'Genf',
+    'genova': 'Genua',
+    'gijon': 'Gijón',
+    'goteborg': 'Göteborg',
+    'gavle': 'Gävle',
+    'borlange': 'Borlänge',
+    'sodertalje': 'Södertälje',
+    'nynashamn': 'Nynäshamn',
+    'kapellskar': 'Kapellskär',
+    'hofn': 'Höfn',
+    'hunedoara': 'Eisenmarkt',
+    'iasi': 'Jassy',
+    'jonkoping': 'Jönköping',
+    'kobenhavn': 'Kopenhagen',
+    'koln': 'Köln',
+    'kosice': 'Kaschau',
+    'krakow': 'Krakau',
+    'liege': 'Lüttich',
+    'liepaja': 'Libau',
+    'lile_rousse': "L'Île-Rousse",
+    'linkoping': 'Linköping',
+    'lodz': 'Lodz',
+    'luxembourg': 'Luxemburg',
+    'malmo': 'Malmö',
+    'milano': 'Mailand',
+    'mitilini': 'Mytilini',
+    'munchen': 'München',
+    'napoli': 'Neapel',
+    'newcastle': 'Newcastle upon Tyne',
+    'nice': 'Nizza',
+    'nis': 'Niš',
+    'novi_sad': 'Neusatz',
+    'nurnberg': 'Nürnberg',
+    'osnabruck': 'Osnabrück',
+    'ostersund': 'Östersund',
+    'ornskoldsvik': 'Örnsköldsvik',
+    'orebro': 'Örebro',
+    'petersburg': 'Sankt Petersburg',
+    'poznan': 'Posen',
+    'prague': 'Prag',
+    'riga': 'Riga',
+    'roma': 'Rom',
+    'ruse': 'Russe',
+    'sangiovanni': 'Villa San Giovanni',
+    'strasbourg': 'Straßburg',
+    'szczecin': 'Stettin',
+    'szeged': 'Szegedin',
+    'tartu': 'Dorpat',
+    'taranto': 'Tarent',
+    'timisoara': 'Temeswar',
+    'torino': 'Turin',
+    'trieste': 'Triest',
+    'umea': 'Umeå',
+    'venezia': 'Venedig',
+    'vilnius': 'Wilna',
+    'vlore': 'Valona',
+    'warszawa': 'Warschau',
+    'wien': 'Wien',
+    'wroclaw': 'Breslau',
+    'zagreb': 'Agram',
+    'zaragoza': 'Saragossa',
+    'zurich': 'Zürich',
+    'lisboa': 'Lissabon',
+    'malaga': 'Málaga',
+    'lehavre': 'Le Havre',
+    'lemans': 'Le Mans',
+    'olsztyn': 'Allenstein',
+    'katowice': 'Kattowitz',
+    'ostrava': 'Ostrau',
+    'brno': 'Brünn',
+    'bratislava': 'Pressburg',
+    'debrecen': 'Debrezin',
+    'pecs': 'Fünfkirchen',
+    'ljubljana': 'Laibach',
+    'rijeka': 'Fiume',
+    'zadar': 'Zara',
+    'osijek': 'Esseg',
+    'porto_vecchi': 'Porto-Vecchio',
+    'dombas': 'Dombås',
+    'frederikshv': 'Frederikshavn',
+    'ivalo': 'Ivalo',
+    'helsinki': 'Helsinki',
+    'jyvaskyla': 'Jyväskylä',
+    'lulea': 'Luleå',
+    'skelleftea': 'Skellefteå',
+    'sundsvall': 'Sundsvall',
+    'kiruna': 'Kiruna',
+    'reykjavik': 'Reykjavík',
+    'isafjordur': 'Ísafjörður',
+    'holmavik': 'Hólmavík',
+    'husavik': 'Húsavík',
+    'olafsvik': 'Ólafsvík',
+    'patreksfjord': 'Patreksfjörður',
+    'thorshofn': 'Þórshöfn',
+    'keflavik': 'Keflavík',
+    'selfoss': 'Selfoss',
+    'blonduos': 'Blönduós',
+    'borgarnes': 'Borgarnes',
+    'kristiansand': 'Kristiansand',
+    'thessaloniki': 'Thessaloniki',
+    'heraklion': 'Iraklion',
+    'kalamata': 'Kalamata',
+    'patras': 'Patras',
+    'rhodes': 'Rhodos',
+    'chania': 'Chania',
+    'chios': 'Chios',
+    'bodo': 'Bodø',
+    'narvik': 'Narvik',
+    'tromso': 'Tromsø',
+    'svolvaer': 'Svolvær',
+    'oulu': 'Oulu',
+    'rovaniemi': 'Rovaniemi',
+    'tornio': 'Tornio',
+    'haparanda': 'Haparanda',
+    'tallinn': 'Tallinn',
+    'narva': 'Narwa',
+    'pskov': 'Pskow',
+    'vyborg': 'Wiborg',
+    'kaliningrad': 'Kaliningrad',
+    'kaunas': 'Kaunas',
+    'klaipeda': 'Memel',
+    'siauliai': 'Schaulen',
+    'tampere': 'Tampere',
+    'turku': 'Turku',
+    'lahti': 'Lahti',
+    'kotka': 'Kotka',
+    'pori': 'Pori',
+    'kuopio': 'Kuopio',
+    'joensuu': 'Joensuu',
+    'kajaani': 'Kajaani',
+    'vaasa': 'Vaasa',
+    'kokkola': 'Kokkola',
+    'lappeenranta': 'Lappeenranta',
+    'mikkeli': 'Mikkeli',
+    'loviisa': 'Loviisa',
+    'naantali': 'Naantali',
+    'olkiluoto': 'Olkiluoto',
+    'karesuando': 'Karesuando',
+    'kuusamo': 'Kuusamo',
+    'kouvola': 'Kouvola',
+    'ventspils': 'Windau',
+    'valmiera': 'Walk',
+    'rezekne': 'Rositten',
+    'utena': 'Utenen',
+    'panevezys': 'Ponewiesch',
+    'mazeikiai': 'Moschaiken',
+    'paldiski': 'Paldiski',
+    'tekirdag': 'Tekirdağ',
+    'istanbul': 'Istanbul',
+    'edirne': 'Edirne',
+    'sofia': 'Sofia',
+    'plovdiv': 'Plowdiw',
+    'varna': 'Varna',
+    'burgas': 'Burgas',
+    'veli_tarnovo': 'Tirnowo',
+    'kozloduy': 'Kosloduy',
+    'pleven': 'Plewen',
+    'karlovo': 'Karlowo',
+    'pirdop': 'Pirdop',
+    'resita': 'Reschitza',
+    'targu_mures': 'Neumarkt am Mieresch',
+    'mangalia': 'Mangalia',
+    'galati': 'Galatz',
+    'bacau': 'Bacău',
+    'brasov': 'Kronstadt',
+    'cluj_napoca': 'Klausenburg',
+    'craiova': 'Craiova',
+    'cernavoda': 'Cernavodă',
+    'pitesti': 'Pitești',
+    'pristina': 'Pristina',
+    'tirana': 'Tirana',
+    'skopje': 'Skopje',
+    'split': 'Split',
+    'zenica': 'Zenica',
+    'sarajevo': 'Sarajevo',
+    'mostar': 'Mostar',
+    'niksic': 'Nikšić',
+    'podgorica': 'Podgorica',
+    'kragujevac': 'Kragujevac',
+    'tuzla': 'Tuzla',
+    'novo_mesto': 'Novo Mesto',
+    'maribor': 'Maribor',
+    'koper': 'Koper',
+    'parma': 'Parma',
+    'livorno': 'Livorno',
+    'terni': 'Terni',
+    'suzzara': 'Suzzara',
+    'verona': 'Verona',
+    'pescara': 'Pescara',
+    'cassino': 'Cassino',
+    'catanzaro': 'Catanzaro',
+    'olbia': 'Olbia',
+    'sassari': 'Sassari',
+    'ajaccio': 'Ajaccio',
+    'bastia': 'Bastia',
+    'calvi': 'Calvi',
+    'bonifacio': 'Bonifacio',
+    'lyon': 'Lyon',
+    'paris': 'Paris',
+    'reims': 'Reims',
+    'rennes': 'Rennes',
+    'nantes': 'Nantes',
+    'brest': 'Brest',
+    'roscoff': 'Roscoff',
+    'toulouse': 'Toulouse',
+    'montpellier': 'Montpellier',
+    'marseille': 'Marseille',
+    'bordeaux': 'Bordeaux',
+    'limoges': 'Limoges',
+    'bourges': 'Bourges',
+    'larochelle': 'La Rochelle',
+    'bayonne': 'Bayonne',
+    'dijon': 'Dijon',
+    'golfech': 'Golfech',
+    'civaux': 'Civaux',
+    'paluel': 'Paluel',
+    'laurent': 'Saint-Laurent',
+    'lille': 'Lille',
+    'calais': 'Calais',
+    'dover': 'Dover',
+    'amsterdam': 'Amsterdam',
+    'rotterdam': 'Rotterdam',
+    'eindhoven': 'Eindhoven',
+    'groningen': 'Groningen',
+    'antwerp': 'Antwerpen',
+    'brussel': 'Brüssel',
+    'hamburg': 'Hamburg',
+    'bremen': 'Bremen',
+    'hannover': 'Hannover',
+    'kiel': 'Kiel',
+    'rostock': 'Rostock',
+    'travemunde': 'Travemünde',
+    'magdeburg': 'Magdeburg',
+    'leipzig': 'Leipzig',
+    'dresden': 'Dresden',
+    'erfurt': 'Erfurt',
+    'stuttgart': 'Stuttgart',
+    'mannheim': 'Mannheim',
+    'werlte': 'Werlte',
+    'winsen': 'Winsen',
+    'dortmund': 'Dortmund',
+    'duisburg': 'Duisburg',
+    'kassel': 'Kassel',
+    'graz': 'Graz',
+    'linz': 'Linz',
+    'salzburg': 'Salzburg',
+    'innsbruck': 'Innsbruck',
+    'klagenfurt': 'Klagenfurt am Wörthersee',
+    'berlin': 'Berlin',
+    'oslo': 'Oslo',
+    'bergen': 'Bergen',
+    'stavanger': 'Stavanger',
+    'trondheim': 'Trondheim',
+    'stockholm': 'Stockholm',
+    'helsingborg': 'Helsingborg',
+    'trelleborg': 'Trelleborg',
+    'kalmar': 'Kalmar',
+    'karlskrona': 'Karlskrona',
+    'vaxjo': 'Växjö',
+    'vasteraas': 'Västerås',
+    'uppsala': 'Uppsala',
+    'falun': 'Falun',
+    'karlstad': 'Karlstad',
+    'hamar': 'Hamar',
+    'lillehammer': 'Lillehammer',
+    'steinkjer': 'Steinkjer',
+    'mo_i_rana': 'Mo i Rana',
+    'kristiansund': 'Kristiansund',
+    'andenes': 'Andenes',
+    'honningsvag': 'Honningsvåg',
+    'odense': 'Odense',
+    'esbjerg': 'Esbjerg',
+    'aalborg': 'Aalborg',
+    'aarhus': 'Aarhus',
+    'hirtshals': 'Hirtshals',
+    'gedser': 'Gedser',
+    'madrid': 'Madrid',
+    'barcelona': 'Barcelona',
+    'sevilla': 'Sevilla',
+    'valencia': 'Valencia',
+    'murcia': 'Murcia',
+    'granada': 'Granada',
+    'bilbao': 'Bilbao',
+    'santander': 'Santander',
+    'leon': 'León',
+    'burgos': 'Burgos',
+    'valladolid': 'Valladolid',
+    'salamanca': 'Salamanca',
+    'soria': 'Soria',
+    'teruel': 'Teruel',
+    'tarragona': 'Tarragona',
+    'lleida': 'Lleida',
+    'pamplona': 'Pamplona',
+    'albacete': 'Albacete',
+    'almeria': 'Almería',
+    'algeciras': 'Algeciras',
+    'huelva': 'Huelva',
+    'badajoz': 'Badajoz',
+    'faro': 'Faro',
+    'porto': 'Porto',
+    'coimbra': 'Coimbra',
+    'vigo': 'Vigo',
+    'setubal': 'Setúbal',
+    'beja': 'Beja',
+    'sines': 'Sines',
+    'olhao': 'Olhão',
+    'guarda': 'Guarda',
+    'navia': 'Navia',
+    'o_barco': 'O Barco',
+    'bailen': 'Bailén',
+    'almaraz': 'Almaraz',
+    'ciudad_real': 'Ciudad Real',
+    'puertollano': 'Puertollano',
+    'mengibar': 'Mengíbar',
+    'vandellos': 'Vandellòs',
+    'villarreal': 'Villarreal',
+    'port_sagunt': 'Port de Sagunt',
+    'ponte_de_sor': 'Ponte de Sor',
+    'el_ejido': 'El Ejido',
+    'kapikule': 'Kapikule',
+    'artand': 'Artand',
+    'hamzabeyli': 'Hamzabeyli',
+    'nadlac': 'Nadlac',
+    'giurgiu': 'Giurgiu',
+    'x_village': 'Winterland',
+}
+
+def _plain_name(key, raw):
+    """Übersetzt griechische/kyrillische und isländische Orts- und Hafennamen in lesbare lateinische Schrift."""
     key = key if isinstance(key, str) else ""
     text = str(raw or key or "").strip()
     if key and key.lower() in LOCAL_NAMES:
-        return LOCAL_NAMES[key.lower()]
-    if text in LOCAL_NAMES:
-        return LOCAL_NAMES[text]
-    if any(ch in GREEK_CYR for ch in text):
-        return text.translate(GREEK_CYR)
-    return text
+        text = LOCAL_NAMES[key.lower()]
+    elif text in LOCAL_NAMES:
+        text = LOCAL_NAMES[text]
+    elif any(ch in GREEK_CYR for ch in text):
+        text = text.translate(GREEK_CYR)
+    text = text.replace("@@", "")  # unübersetzte Lokalisierungs-Marker entfernen
+    text = (text.replace("ð", "d").replace("Ð", "D").replace("þ", "th").replace("Þ", "Th")
+            .replace("æ", "ae").replace("Æ", "Ae"))
+    return text.strip()
+
+def clean_name(key, raw):
+    """Anzeigename: deutsche Schreibweise aus GERMAN_NAMES, sonst der Name aus dem Spiel (lateinische Schrift)."""
+    if isinstance(key, str) and key in GERMAN_NAMES:
+        return GERMAN_NAMES[key]
+    return _plain_name(key, raw)
 
 def kind_of(*names):
     s = " ".join(str(n) for n in names if n).lower()
@@ -770,11 +1197,21 @@ def dekey(text):
     return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
 
 def port_city(d, port):
-    """Nur eindeutige Treffer (gleiche ID oder gleicher Name), sonst None."""
+    """Eindeutige Treffer: gleiche ID, gleicher Name, sonst eindeutiger Teilnamen-Treffer (z. B. 'Rotterdam - Europoort'), sonst None."""
     if port in d["cities"]:
         return port
-    name = clean_name(port, d["ports"].get(port, port)).lower()
-    return next((k for k, n in d["cities"].items() if clean_name(k, n).lower() == name), None)
+    name = _plain_name(port, d["ports"].get(port, port)).lower()
+    exact = next((k for k, n in d["cities"].items() if _plain_name(k, n).lower() == name), None)
+    if exact:
+        return exact
+    if len(name) < 4:
+        return None
+    hits = []
+    for k, n in d["cities"].items():
+        c = _plain_name(k, n).lower()
+        if len(c) >= 4 and (c in name or name in c):
+            hits.append(k)
+    return hits[0] if len(hits) == 1 else None
 
 def _gdist(d, a, b):
     """Luftlinie zwischen zwei Städten in km (gleicher Maßstab wie bei den Nachbarorten), None ohne Position."""
@@ -791,8 +1228,9 @@ def ferry_index(d):
         adj = {}
         for a, b in d.get("links", []):
             ca, cb = port_city(d, a), port_city(d, b)
-            if ca and cb and ca != cb:
-                adj.setdefault(ca, set()).add((cb, a, b))
+            key, tgt = ca or a, cb or b  # reine Fährhäfen ohne eigene Stadt (z. B. seydisfjordur) bleiben erhalten
+            if key != tgt:
+                adj.setdefault(key, set()).add((tgt, a, b))
         _FERRY_INDEX.update(data=d, adj={k: sorted(v) for k, v in adj.items()})
     return _FERRY_INDEX["adj"]
 
@@ -804,8 +1242,349 @@ ISLAND_CITIES = {"london", "manchester", "birmingham", "liverpool", "leeds", "br
 def is_island(d, city):
     if not city:
         return False
-    name = clean_name(city, d.get("cities", {}).get(city, city)).lower()
+    name = _plain_name(city, d.get("cities", {}).get(city, city)).lower()
     return city.lower() in ISLAND_CITIES or name in ISLAND_CITIES
+
+# Inselgruppen: Städte dieser Gruppen sind vom Festland getrennt, unabhängig von Abständen über Wasser
+ISLAND_GROUPS = {  # nur Inseln ohne Brücke/Tunnel zum Festland (Dänemark, Schweden, Lofoten bewusst nicht)
+    "island": {"reykjavik", "akureyri", "egilsstadir", "borgarnes", "blonduos", "thorshofn", "selfoss", "hofn",
+               "isafjordur", "keflavik", "husavik", "holmavik", "olafsvik", "patreksfjord",
+               "thorlakshofn", "seydisfjodur", "seydisfjordur", "brjanslaekur"},  # Fährhäfen der Insel ohne eigene Stadt
+    "gb": {"aberdeen", "birmingham", "cambridge", "cardiff", "carlisle", "edinburgh", "felixstowe", "glasgow",
+           "grimsby", "harwich", "hull", "liverpool", "london", "manchester", "newcastle", "plymouth",
+           "sheffield", "southampton", "swansea", "dover"},
+    "sardinia": {"cagliari", "olbia", "sassari"},
+    "corsica": {"ajaccio", "bastia", "bonifacio", "calvi", "lile_rousse", "porto_vecchi"},
+    "sicily": {"catania", "messina", "palermo"},
+    "crete": {"chania", "heraklion"},
+    "rhodes": {"rhodes"},
+    "chios": {"chios"},
+    "lesbos": {"mitilini"},
+    "kefalonia": {"argostoli"},
+}
+
+def scale_of(city):
+    """Maßstab der Karte: Großbritannien 1:15, übrige Karte 1:19 (reale km = Spiel-km * Maßstab)."""
+    return 15 if island_of(city) == "gb" else 19
+
+def land_limit(a, b):
+    """Grenze für Landverbindung in Spiel-km: 285 reale km, umgerechnet mit dem Maßstab der Strecke."""
+    return 285 / (15 if scale_of(a) == 15 and scale_of(b) == 15 else 19)
+
+def island_of(city):
+    return next((g for g, members in ISLAND_GROUPS.items() if city in members), None)
+
+FERRY_COST = 30.0  # Fallback-Kosten je Fährkante (nur wenn Koordinaten fehlen)
+
+def ferry_cost(pos, na, nb):
+    """Fährkosten = Luftlinie zwischen den Häfen (Spiel-km * 1.35, wie Landstrecken), sonst 80."""
+    if na in pos and nb in pos:
+        return math.hypot(pos[na][0] - pos[nb][0], pos[na][1] - pos[nb][1]) * 4 * 1.35
+    return 80.0
+
+DK_SET = {"aalborg", "aarhus", "esbjerg", "frederikshv", "hirtshals", "odense", "gedser", "kobenhavn", "rodby", "puttgarden"}
+SCAN_SET = {"goteborg", "malmo", "helsingborg", "trelleborg", "kalmar", "karlskrona", "vaxjo", "linkoping", "jonkoping",
+            "orebro", "karlstad", "stockholm", "uppsala", "gavle", "falun", "borlange", "sodertalje", "nynashamn",
+            "kapellskar", "vasteraas", "umea", "lulea", "skelleftea", "ostersund", "sundsvall", "ornskoldsvik", "kiruna",
+            "arvidsjaur", "oslo", "bergen", "stavanger", "kristiansand", "kristiansund", "alesund", "trondheim", "dombas",
+            "lillehammer", "hamar", "steinkjer", "mo_i_rana", "bodo", "narvik", "svolvaer", "tromso", "alta", "andenes",
+            "honningsvag", "helsinki", "turku", "tampere", "oulu", "rovaniemi", "tornio", "haparanda"}
+
+def kattegat_blocked(a, b):
+    """Keine Landkante zwischen Dänemark und Schweden/Norwegen/Finnland, außer Öresund (kobenhavn-malmo)."""
+    if {a, b} == {"kobenhavn", "malmo"}:
+        return False
+    return (a in DK_SET and b in SCAN_SET) or (b in DK_SET and a in SCAN_SET)
+
+_LANDMASS_CACHE = {}
+
+def same_landmass(d, src, dst):
+    """BFS über Nachbarorte (max. 15 Spiel-km = ca. 285 reale km, Maßstab 1:19): True = über Land erreichbar, None = Position fehlt.
+    Inselgruppen (ISLAND_GROUPS) gelten vorab: Insel gegen Festland = getrennt."""
+    ga, gb = island_of(src), island_of(dst)
+    if ga or gb:
+        return ga == gb
+    pos = d.get("pos", {})
+    if src not in pos or dst not in pos:
+        return None
+    key = (id(d), src, dst)
+    if key in _LANDMASS_CACHE:
+        return _LANDMASS_CACHE[key]
+    seen, queue, i, ok, max_jump = {src}, [src], 0, False, 0.0
+    parent = {src: None}
+    fpairs = set()  # Fährpaare: zwei Städte mit Fährverbindung liegen durch Wasser getrennt
+    for a_, b_ in d.get("links", []):
+        ca_, cb_ = port_city(d, a_), port_city(d, b_)
+        if ca_ and cb_ and ca_ != cb_:
+            fpairs.add(frozenset((ca_, cb_)))
+    while i < len(queue) and not ok:
+        c = queue[i]
+        i += 1
+        if c == dst:
+            ok = True
+            break
+        for n in pos:
+            if n not in seen:
+                dd = _gdist(d, c, n)
+                if dd is not None and dd <= land_limit(c, n) and frozenset((c, n)) not in fpairs:
+                    seen.add(n)
+                    queue.append(n)
+                    parent[n] = c
+                    max_jump = max(max_jump, dd)
+    _LANDMASS_CACHE[key] = ok
+    brücke = ""
+    if ok:  # längstes Teilstück des Landwegs nennen: dort liegt eine Brücke über Wasser, wenn die Strecke falsch ist
+        node, longest = dst, (0.0, None, None)
+        while parent.get(node) is not None:
+            prev = parent[node]
+            dd = _gdist(d, prev, node) or 0.0
+            if dd > longest[0]:
+                longest = (dd, prev, node)
+            node = prev
+        brücke = f", längstes Teilstück {longest[1]}-{longest[2]} ({longest[0]:.0f} km)"
+    diag(f"Landweg {src}->{dst}: verbunden={ok}, max_sprung={max_jump:.0f} km{brücke}")
+    return ok
+
+def dump_analysis(d, path):
+    """Einmal-Analyse der Karte für die Fehlersuche: Landmassen, lange Sprünge, Fährpaare mit Abstand."""
+    pos, cities, links = d.get("pos", {}), d.get("cities", {}), d.get("links", [])
+    km = d.get("ferry_km", {})
+    name = lambda k: clean_name(k, cities.get(k, k))
+    out = [f"Städte mit Position: {len(pos)} von {len(cities)}",
+           f"Fähr-Verbindungen: {len(links)}, davon mit Wasser-km: {len(km)}", ""]
+    fpairs = set()
+    for a_, b_ in links:
+        ca_, cb_ = port_city(d, a_), port_city(d, b_)
+        if ca_ and cb_ and ca_ != cb_:
+            fpairs.add(frozenset((ca_, cb_)))
+    out.append("== Städte (ID | Name | Position) ==")
+    for k in cities:
+        out.append(f"{k} | {name(k)} | {pos.get(k)}")
+    out.append("== Häfen (ID | Name | zugeordnete Stadt) ==")
+    for k, n in d.get("ports", {}).items():
+        out.append(f"{k} | {clean_name(k, n)} | {port_city(d, k)}")
+    out.append("== Fähren (Hafen -> Stadt, km) ==")
+    for a_, b_ in links:
+        dk = km.get(f"{a_}|{b_}", km.get(f"{b_}|{a_}"))
+        out.append(f"{a_} ({port_city(d, a_)}) <-> {b_} ({port_city(d, b_)}): {dk} km")
+    seen, comps = set(), []
+    for start in pos:
+        if start in seen:
+            continue
+        seen.add(start)
+        comp, queue, i = [start], [start], 0
+        while i < len(queue):
+            c = queue[i]; i += 1
+            for n in pos:
+                if n not in seen and frozenset((c, n)) not in fpairs:
+                    dd = _gdist(d, c, n)
+                    if dd is not None and dd <= land_limit(c, n):
+                        seen.add(n); queue.append(n); comp.append(n)
+        comps.append(comp)
+    comps.sort(key=len, reverse=True)
+    out += ["", f"== Landmassen (Grenze 285 reale km, Maßstab 1:15 UK / 1:19 sonst): {len(comps)} ==" ]
+    for comp in comps[:12]:
+        out.append(f"[{len(comp)} Städte] " + ", ".join(name(c) for c in comp[:40]) + (" ..." if len(comp) > 40 else ""))
+    out += ["", "== Längste Sprünge innerhalb einer Landmasse (über 150 km) =="]
+    hops = []
+    keys = list(pos)
+    for i, a_ in enumerate(keys):
+        for b_ in keys[i + 1:]:
+            dd = _gdist(d, a_, b_)
+            if dd is not None and 5 < dd <= land_limit(a_, b_) and frozenset((a_, b_)) not in fpairs:
+                hops.append((dd, a_, b_))
+    for dd, a_, b_ in sorted(hops, reverse=True)[:60]:
+        out.append(f"{dd:.0f} km: {name(a_)} - {name(b_)}")
+    for key in ("reykjavik", "hamburg", "dover", "brussel"):
+        if key in pos:
+            comp = next((c for c in comps if key in c), [])
+            out.append(f"Landmasse von {name(key)}: {len(comp)} Städte")
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+
+_FERRY_GRAPH_CACHE = {}
+
+def ferry_graph(d):
+    """Ungerichteter Graph: Land-Kanten (<= 15 Spiel-km, Insel-Regel, Kosten = Luftlinie * 1.35) und
+    Fähr-Kanten (Kosten = Wasser-km, sonst 250). Häfen ohne Koordinaten hängen an allen Städten ihrer Insel (Kosten 0)."""
+    key = id(d)
+    if key in _FERRY_GRAPH_CACHE:
+        return _FERRY_GRAPH_CACHE[key]
+    pos, km, links = d.get("pos", {}), d.get("ferry_km", {}), d.get("links", [])
+    node_of = lambda x: port_city(d, x) or x
+    fpairs = set()
+    for a, b in links:
+        na, nb = node_of(a), node_of(b)
+        if na != nb and na in pos and nb in pos:
+            fpairs.add(frozenset((na, nb)))
+    adj = {}
+    def add(a, b, cost, pair=None):
+        adj.setdefault(a, []).append((b, cost, pair))
+        adj.setdefault(b, []).append((a, cost, pair))
+    cs = list(pos)
+    for i, a in enumerate(cs):
+        for b in cs[i + 1:]:
+            if frozenset((a, b)) in fpairs or (island_of(a) or island_of(b)) and island_of(a) != island_of(b) or kattegat_blocked(a, b):
+                continue
+            dd = math.hypot(pos[a][0] - pos[b][0], pos[a][1] - pos[b][1]) * 4
+            if dd <= land_limit(a, b):
+                add(a, b, dd * 1.35)
+    for a, b in links:
+        na, nb = node_of(a), node_of(b)
+        if na == nb:
+            continue
+        cost = ferry_cost(d.get("pos", {}), na, nb)  # Kosten aus Koordinaten
+        add(na, nb, cost, (a, b))
+    for p in d.get("ports", {}):  # jeder Hafen: eigene Stadt -> Knoten ist die Stadt; sonst Insel-Anbindung unten
+        city = port_city(d, p)
+        if city and city in pos and p not in pos and p != city:
+            add(p, city, 5.0)  # Hafen mit Stadt-Koordinaten: kurze Verbindung zur Stadt
+    for n in list(adj):  # Hafen ohne Koordinaten: an alle Städte seiner Insel
+        if n not in pos and island_of(n):
+            for c in cs:
+                if island_of(c) == island_of(n):
+                    add(n, c, 0.0)
+    _FERRY_GRAPH_CACHE[key] = adj
+    return adj
+
+def ferry_route(d, origin, dst):
+    """Kürzester Weg (Dijkstra) origin -> dst. Gibt alle Fähren auf dem Weg in Reisereihenfolge zurück (leere Liste = keine)."""
+    import heapq
+    adj = ferry_graph(d)
+    if origin not in adj or dst not in adj:
+        return []
+    node_of = lambda x: port_city(d, x) or x
+    dist, prev, heap = {origin: 0.0}, {origin: None}, [(0.0, origin)]
+    while heap:
+        dd, n = heapq.heappop(heap)
+        if n == dst:
+            break
+        if dd > dist.get(n, float("inf")):
+            continue
+        for m, cost, pair in adj.get(n, []):
+            nd = dd + cost
+            if nd < dist.get(m, float("inf")):
+                dist[m], prev[m] = nd, (n, pair)
+                heapq.heappush(heap, (nd, m))
+    if dst not in prev:
+        return []
+    steps, n = [], dst
+    while prev.get(n) is not None:
+        came_from, pair = prev[n]
+        if pair:
+            steps.append((came_from, pair))
+        n = came_from
+    out = []  # alle Fähren in Reisereihenfolge, Starthafen zuerst
+    for came_from, (a, b) in reversed(steps):
+        out.append((a, b) if node_of(a) == came_from else (b, a))
+    return out
+
+def port_display(d, port):
+    """Anzeigename eines Hafens: immer wie seine Stadt (deutsch), sonst der Hafenname."""
+    city = port_city(d, port)
+    if city:
+        return clean_name(city, d.get("cities", {}).get(city, city))
+    return clean_name(port, d.get("ports", {}).get(port, port))
+
+def dijkstra_all(adj, src):
+    import heapq
+    dist, heap = {src: 0.0}, [(0.0, src)]
+    while heap:
+        dd, n = heapq.heappop(heap)
+        if dd > dist.get(n, float("inf")):
+            continue
+        for m, cost, _pair in adj.get(n, []):
+            nd = dd + cost
+            if nd < dist.get(m, float("inf")):
+                dist[m] = nd
+                heapq.heappush(heap, (nd, m))
+    return dist
+
+def weitere_faehren(d, origin, dst, main_pair):
+    """Weitere Fähren: Verbindungen, deren Umweg gegenüber dem besten Weg höchstens 900 reale km beträgt
+    (umgerechnet in Kostenpunkte: 900 / 19 * 1.35). Sortiert nach Gesamtweg."""
+    adj = ferry_graph(d)
+    if origin not in adj or dst not in adj:
+        return []
+    do, dd_ = dijkstra_all(adj, origin), dijkstra_all(adj, dst)
+    best = do.get(dst)
+    limit = 350 / 19 * 1.35  # Umweg-Puffer: 350 reale km
+    land_adj = {k: [(m, c, None) for m, c, p in v if p is None] for k, v in adj.items()}
+    land_best = dijkstra_all(land_adj, origin).get(dst)  # reiner Landweg (Brücken inklusive)
+    node_of = lambda x: port_city(d, x) or x
+    out = []
+    for a, b in d.get("links", []):
+        for p, q in ((a, b), (b, a)):
+            np_, nq = node_of(p), node_of(q)
+            if (p, q) == main_pair or np_ not in do or nq not in dd_:
+                continue
+            total = do[np_] + ferry_cost(d.get("pos", {}), np_, nq) + dd_[nq]
+            if land_best is not None:  # Landroute: Fähre nur mögliche Alternative, wenn höchstens 25 % länger
+                ok = total <= 1.25 * land_best
+            else:  # Insel: höchstens 25 % Umweg gegenüber der besten Route
+                ok = best is None or total <= 1.25 * best
+            if ok:
+                out.append((total, p, q))
+    seen, res = set(), []
+    for total, p, q in sorted(out):
+        if frozenset((p, q)) in seen:
+            continue
+        seen.add(frozenset((p, q)))
+        res.append((p, q))
+    return res[:6]
+
+def land_reachable(d, origin, dst):
+    """Gibt es eine reine Landroute (Brücken wie Öresund inklusive)?"""
+    adj = ferry_graph(d)
+    if origin not in adj or dst not in adj:
+        return False
+    seen, stack = {origin}, [origin]
+    while stack:
+        n = stack.pop()
+        if n == dst:
+            return True
+        for m, _cost, pair in adj.get(n, []):
+            if pair is None and m not in seen:
+                seen.add(m)
+                stack.append(m)
+    return False
+
+def tour_eval(d, start, dest, strecke_km, preis, dest_has_load):
+    """Tour prüfen: €/km mit Rückfahrt-Hälfte, wenn am Ziel keine neue Ladung ist. Fähren über den Dijkstra-Weg."""
+    basis = preis / strecke_km
+    eff = basis if dest_has_load else basis / 2.0
+    hinweis = "neue Ladung am Ziel vorhanden" if dest_has_load else "keine neue Ladung am Ziel, Rückfahrt mitgerechnet"
+    land = land_reachable(d, start, dest)
+    faehren = [] if land else ferry_route(d, start, dest)
+    main = faehren[0] if faehren else None
+    weitere = [w for w in weitere_faehren(d, start, dest, main) if w not in faehren]
+    fazit = "✅ Diese Tour lohnt sich." if eff >= 15.0 else "❌ Diese Tour lohnt sich eher nicht."
+    tipp = "💡 Vor Fahrtantritt bitte auf der Karte (M) prüfen und für deinen Wunsch-Hafen selbst einen Wegpunkt setzen."
+    return {"text": f"{eff:.2f} €/km ({hinweis})", "fazit": fazit, "faehren": faehren, "weitere": weitere,
+            "land": land, "tipp": tipp}
+
+def resolve_city(d, text):
+    """Text (Spielname oder Anzeigename) -> Stadt-ID, sonst None."""
+    t = (text or "").strip().lower()
+    if not t:
+        return None
+    for k, v in d.get("cities", {}).items():
+        if t in (k.lower(), v.lower(), clean_name(k, v).lower()):
+            return k
+    return None
+
+def rl_label(rl_min, now_hm):
+    """Restzeit kompakt mit Ankunftsuhrzeit: '⏱ 48 Min. (13:02)'."""
+    h, m = map(int, now_hm.split(":"))
+    t = (h * 60 + m + int(rl_min)) % (24 * 60)
+    return f"⏱ {int(rl_min)} Min. ({t // 60:02d}:{t % 60:02d})"
+
+def tts_tour(ziel, faehren, eff, lohnt):
+    """Sprachansage Tour prüfen (Haupt-Fähre + Tipp)."""
+    satz = "Diese Tour lohnt sich." if lohnt else "Diese Tour lohnt sich eher nicht."
+    weg = f"über die Fähre {faehren[0][0]} nach {faehren[0][1]}" if faehren else "über Land"
+    return (f"Tour nach {ziel} {weg}: {eff:.2f} Euro pro Kilometer. {satz} "
+            "Bitte prüfe deine Route vor Fahrtantritt kurz auf der Karte und setze für deinen Wunsch-Hafen selbst einen Wegpunkt.")
 
 def ferry_options(d, src, dst, live_city=None):
     """Fähren für die Route, rein aus GPS-Positionen und Fährverbindungen.
@@ -814,54 +1593,22 @@ def ferry_options(d, src, dst, live_city=None):
     Ergebnis: [(Wasser-km oder None, Starthafen, Zielhafen, Modus)], aktive zuerst, dann kürzeste Überfahrt."""
     if not dst or not d.get("links"):
         return []
-    adj = ferry_index(d)
-    km, ports = d.get("ferry_km", {}), d.get("ports", {})
-    island = is_island(d, dst) or (src != dst and is_island(d, src))
-    auto_mode = "aktiv" if island else "optional"
+    km, ports = {}, d.get("ports", {})  # keine Wasser-km mehr
+    sm = same_landmass(d, src, dst) if src and src != dst else None
+    island = (not sm) if sm is not None else False
     found = {}
-
-    def take(a, b, mode):
-        if found.get((a, b)) != "aktiv":
-            found[(a, b)] = mode
-
-    if live_city and live_city != dst:  # 1: am Hafen, Überfahrt bringt deutlich näher ans Ziel -> aktiv
-        here = _gdist(d, live_city, dst)
-        for cb, a, b in adj.get(live_city, []):
-            there = _gdist(d, cb, dst)
-            if here and there is not None and there < 0.8 * here:
-                take(a, b, "aktiv")
-    if not found and src and src != dst:  # 2: direkte Überfahrt zwischen Start und Ziel
-        for cb, a, b in adj.get(src, []):
-            if cb == dst:
-                take(a, b, auto_mode)
-    if not found:  # 3: Gesamtstrecke Start-Hafen, Überfahrt, Ziel-Hafen; kürzeste Kombination gewinnt
-        def sea(a, b):  # Wasser-km der Überfahrt, sonst Schätzwert 150
-            return km.get(f"{a}|{b}", km.get(f"{b}|{a}")) or 150
-        best = None
-        for origin in dict.fromkeys(c for c in (src, live_city) if c and c != dst):
-            base = _gdist(d, origin, dst)
-            if not base:
-                continue
-            for start, links in adj.items():
-                gap = _gdist(d, origin, start)
-                if gap is None or gap > 350:  # Umkreis: bis 350 Spiel-km um den Startpunkt
-                    continue
-                for cb, a, b in links:
-                    there = _gdist(d, cb, dst)
-                    if there is None or there >= 0.75 * base:
-                        continue
-                    total = gap + sea(a, b) + there
-                    if best is None or total < best[0]:
-                        best = (total, a, b)
-            if best:
-                break
-        if best:
-            take(best[1], best[2], auto_mode)
-    rows = [(dist, clean_name(a, ports.get(a, a)), clean_name(b, ports.get(b, b)), mode)
+    for pair in ferry_route(d, live_city or src, dst):  # alle Fähren auf dem kürzesten Weg = Pflicht
+        found[pair] = "aktiv"
+    rows = [(dist, port_display(d, a), port_display(d, b), mode)
             for ((a, b), mode), dist in ((item, km.get(f"{item[0][0]}|{item[0][1]}",
                                                         km.get(f"{item[0][1]}|{item[0][0]}")))
                                           for item in found.items())]
-    return sorted(rows, key=lambda r: (r[3] != "aktiv", r[0] is None, r[0] or 0, dekey(r[1])))
+    diag(f"Fähre {src} -> {dst} (Startort={live_city}, Stadt Start={port_city(d, src)}, Stadt Ziel={port_city(d, dst)}, "
+        f"Insel={island}, Landweg={sm}): "
+        + (", ".join(f"{r[1]}->{r[2]} [{r[3]}, {r[0]} km]" for r in rows) or "keine Fähre"))
+    travel = [r for r in rows if r[3] == "aktiv"]  # bereits in Reisereihenfolge (Einfügung in found)
+    rest = sorted((r for r in rows if r[3] != "aktiv"), key=lambda r: ({"route": 1, "optional": 2}.get(r[3], 3), r[0] is None, r[0] or 0, dekey(r[1])))
+    return travel + rest
 
 MIN_CARGOS, MIN_SHARE = 2, 0.05  # Firmenregel: so viele passende Frachten in out/ und so viel Anteil
 
@@ -1075,7 +1822,8 @@ def parse_telemetry(b):
             "heading": (1 - struct.unpack_from("<f", b, 2224)[0]) % 1 * 360,  # SDK: Orientierung als float32 nach der Position
             "attached": bool(b[6080]), "body": b[7048:7112].split(b"\0")[0].decode("ascii", "replace"), "job": parse_job(b),
             "truck_brand": brand, "truck_name": name, "truck": f"{brand} {name}".strip(),
-            "odometer": odo, "odo_text": odo_text(odo)}
+            "odometer": odo, "odo_text": odo_text(odo),
+            "nav_dist": f(1060), "nav_time": f(1064)}  # Navi: Meter und Spielsekunden bis zum Ziel
 
 # Auftragsfelder im Shared Memory: Offsets am laufenden Spiel verifiziert (Local\SCSTelemetry).
 JOB_LAYOUT = {"cargo_id": (2556, 64), "city_dst_id": (2684, 64), "city_src_id": (2940, 64), "job_market": (3404, 32)}
@@ -1090,7 +1838,11 @@ def parse_job(b):
     dst = text("city_dst_id")
     if not dst:
         return None
-    return {"src": text("city_src_id"), "dst": dst, "cargo": text("cargo_id"), "market": text("job_market")}
+    cargo, market = text("cargo_id"), text("job_market")
+    nav = struct.unpack_from("<f", b, 1060)[0] if len(b) >= 1064 else 0.0
+    if nav <= 0 and (not cargo or not market):  # beendet/abgebrochen
+        return None
+    return {"src": text("city_src_id"), "dst": dst, "cargo": cargo, "market": market}
 
 class TelemetryMixin:
     def telemetry_bar(self, parent):
@@ -1155,6 +1907,10 @@ class TelemetryMixin:
 
     def apply_telemetry(self, t):
         self.truck = t
+        prev = getattr(self, "_prev_pos", None)
+        if t and prev and math.hypot(t["x"] - prev[0], t["z"] - prev[1]) > 500:  # Porten (Schnellreise / F7-Werkstatt)
+            self._just_teleported = True
+        self._prev_pos = (t["x"], t["z"]) if t else None
         if not t or not t.get("attached"):
             self.tel_trailer = "Alle"
         elif trailer(t["body"]):  # Anhänger bleibt gemerkt, solange er angehängt ist
@@ -1164,7 +1920,7 @@ class TelemetryMixin:
             spots = {c: (p[0] * 4000 - t["x"]) ** 2 + (p[1] * 4000 - t["z"]) ** 2
                      for c, p in self.data.get("pos", {}).items()}
             near = min(spots, key=spots.get, default=None)
-            if near and spots[near] < 3000 ** 2:
+            if near and spots[near] < 8000 ** 2:
                 self.live_city = near
         job = (t or {}).get("job")
         table_key = ((job["src"], job["dst"], job["cargo"]) if job else None, self.last_city, self.live_city,
@@ -1197,6 +1953,7 @@ class TelemetryMixin:
             key = (job["src"], job["dst"], job["cargo"])
             if key != self.last_job_key:  # neuer Auftrag: Zielstadt setzen, einmal ansagen
                 self.last_job_key = key
+                self._dst_announced = False
                 label = next((n for n, k in self.city_ids.items() if k == job["dst"]), None)
                 src_label = next((n for n, k in self.city_ids.items() if k == job["src"]), None)
                 dst_label = next((n for n, k in self.city_ids.items() if k == job["dst"]), None)
@@ -1207,20 +1964,36 @@ class TelemetryMixin:
                 body = None if self.trailer.get() == "Alle" else self.trailer.get()
                 self.speak(f"Neuer Auftrag von {src} nach {dst}. " + self.spoken_city(job["dst"], dst, body)
                            + self.ferry_speech(job["src"], job["dst"]))
+            nd = t.get("nav_dist") or 0
+            dp = self.data.get("pos", {}).get(job["dst"])
+            if nd > 0:  # Navi-Abstand in Metern
+                near_ok = nd < 3500
+            else:  # ohne Navi: Abstand zum Stadtzentrum
+                near_ok = bool(dp) and (dp[0] * 4000 - t["x"]) ** 2 + (dp[1] * 4000 - t["z"]) ** 2 < 2800 ** 2
+            if self.live_city == job["dst"] and near_ok and not getattr(self, "_dst_announced", False):
+                self._dst_announced = True
+                self.speak(f"Zielstadt {dst} erreicht.")
         else:  # ohne Auftrag: nächste Stadt in der Nähe erkennen
             self.fuel_text.set(tank)
             self.last_job_key = None
             spots = {c: (p[0] * 4000 - t["x"]) ** 2 + (p[1] * 4000 - t["z"]) ** 2
                      for c, p in self.data.get("pos", {}).items()}
             city = min(spots, key=spots.get, default=None)
-            if city and spots[city] < 3000 ** 2 and city != self.last_city:
+            if city and spots[city] < 8000 ** 2 and city != self.last_city:
                 self.last_city = city
                 self.show_job()
                 label = next((n for n, k in self.city_ids.items() if k == city), None)
+                if label and getattr(self, "_just_teleported", False):
+                    self._just_teleported = False
+                    self.speak(f"Neuer Standort: {label}. " + self.spoken_city(
+                        city, label, None if self.tel_trailer == "Alle" else self.tel_trailer))
                 if label and not self.manual_view:  # eigene Auswahl wird nicht überschrieben
                     self.target.set(label)
                     self.dest.set("Kein Ziel")
                     self.show()
+            elif (not city or spots[city] >= 8000 ** 2) and self.last_city is not None:  # Teleport: keine Stadt in Reichweite
+                self.last_city = None
+                self.show_job()
         if t["warning"]:  # Kraftstoffwarnung einmal pro Tankfüllung
             if not self.fuel_warned:
                 self.fuel_warned = True
@@ -1287,6 +2060,12 @@ class App(TelemetryMixin, tk.Tk):
             self.iconbitmap(default=str(icon))
         self.data = load(DATA, {})
         self.data_cache = {}  # Spieldaten je Spiel im Speicher
+        try:  # Fehlersuche: Karten-Analyse bei jedem Start frisch ins Logbuch (siehe DIAG_ON)
+            if DIAG_ON and self.data.get("pos"):
+                DIAG_FILE.unlink(missing_ok=True)
+                dump_analysis(self.data, DIAG_FILE)
+        except Exception as e:
+            diag(f"Analyse beim Start fehlgeschlagen: {e}")
         basis = basis_path(SPIEL["code"])
         if not self.data.get("depots") and basis.is_file():
             self.data = load(basis, {})
@@ -1326,6 +2105,7 @@ class App(TelemetryMixin, tk.Tk):
         menu.add_command(label="Tastatur-Hilfe", command=lambda: self.settings(3))
         self.menus = (menu, sizes, voices)
         menu.add_command(label="Log öffnen", command=self.open_log)
+        menu.add_command(label="Fehlersuche öffnen", command=self.open_diag)
         self.game = tk.StringVar(value=SPIEL["code"])
         games = tk.Menu(menu, tearoff=0)
         for code, info in GAMES.items():
@@ -1389,6 +2169,7 @@ class App(TelemetryMixin, tk.Tk):
         right_col.grid(row=0, column=1, sticky="nsew", padx=(3, 0))
         search = ttk.Frame(left_col)
         search.pack(fill="x", pady=(0, 5))
+        self.build_tour_frame(left_col)
         ttk.Label(search, text="Stadt nachschauen").pack(side="left", padx=(0, 5))
         self.single_search = ttk.Combobox(search, width=20)
         self.single_search.pack(side="left", fill="x", expand=True)
@@ -1402,6 +2183,7 @@ class App(TelemetryMixin, tk.Tk):
         self.trailer = ttk.Combobox(trailer_line, state="readonly", width=21)
         self.trailer.pack(side="left", fill="x", expand=True)
         self.trailer.bind("<<ComboboxSelected>>", lambda e: self.select_manual_trailer())
+        no_typing_beep(self.trailer)
         self.no_adr = tk.BooleanVar(value=False)
         ttk.Checkbutton(left_col, text="Nur ohne ADR (Gefahrgut)", variable=self.no_adr,
                         command=self.show).pack(anchor="w", pady=4)
@@ -1417,6 +2199,8 @@ class App(TelemetryMixin, tk.Tk):
         self.cargo = self.tree  # bestehende Schnittstelle für Farbschema
         self.target = ttk.Combobox(town, state="readonly")
         self.dest = ttk.Combobox(town, state="readonly")
+        no_typing_beep(self.target)
+        no_typing_beep(self.dest)
         self.apply_colors()
 
     def apply_colors(self):
@@ -1567,6 +2351,11 @@ class App(TelemetryMixin, tk.Tk):
 
     def show_job(self):
         self.job_tree.delete(*self.job_tree.get_children())
+        jk = (self.truck or {}).get("job") if self.truck else None
+        key = (jk.get("src"), jk.get("dst")) if jk else None
+        if getattr(self, "_job_key", None) is not None and key is None and hasattr(self, "tour_seeweg"):
+            self.tour_seeweg.set("0")  # aktiver Auftrag beendet/abgebrochen
+        self._job_key = key
         body = None if self.tel_trailer == "Alle" else self.tel_trailer
         job = self.truck.get("job") if self.truck else None
         cities = self.data.get("cities", {})
@@ -1585,20 +2374,26 @@ class App(TelemetryMixin, tk.Tk):
             city = self.last_city if self.truck else None
             name = clean_name(city, cities.get(city, city)) if city else "unbekannt"
             self.route_label.set(f"Aktueller Standort: {name}")
+            body_live = None if self.trailer.get() in ("", "Alle") else self.trailer.get()
             if city in cities:
-                self.insert_city_block(city, body, self.job_tree)
+                self.insert_city_block(city, body_live, self.job_tree)
 
     def insert_ferry(self, src, dst):
         """Fähre für die Route in der 2-Spalten-Ansicht: 'aktiv' als blaue Zeile, sonst eine dezente Option."""
         options = ferry_options(self.data, src, dst, self.live_city or self.last_city)
         active = [o for o in options if o[3] == "aktiv"]
+        route = [o for o in options if o[3] == "route"]
         for km, start, end, _mode in active:
-            dist = f"{km} km über Wasser" if km is not None else "Entfernung unbekannt"
-            self.job_tree.insert("", "end", values=("⛴ FÄHRE", f"Starthafen: {start} → Zielhafen: {end}", dist),
+            dist = f"{km} km über Wasser" if km is not None else ""
+            self.job_tree.insert("", "end", values=("⛴ FÄHRE", f"{start} → {end}", dist),
                                  tags=("Fähre",))
-        if not active and options:
+        for km, start, end, _mode in route:
+            dist = f"{km} km über Wasser" if km is not None else ""
+            self.job_tree.insert("", "end", values=("⛴ FÄHRE", f"{start} → {end}", dist),
+                                 tags=("Option",))
+        if not active and not route and options:
             km, start, end, _mode = options[0]
-            dist = f"{km} km über Wasser" if km is not None else "Entfernung unbekannt"
+            dist = f"{km} km über Wasser" if km is not None else ""
             self.job_tree.insert("", "end", values=("⛴ MÖGLICH", f"Optional: Starthafen {start} → Zielhafen {end}", dist),
                                  tags=("Option",))
 
@@ -1611,6 +2406,8 @@ class App(TelemetryMixin, tk.Tk):
         self.city_ids = {clean_name(k, n): k for k, n in cities.items()}
         self.target["values"] = ["Alle Orte", *sorted(self.city_ids, key=dekey)]
         self.single_search["values"] = sorted(self.city_ids, key=dekey)
+        for tb in getattr(self, "tour_boxes", []):  # Tour prüfen: gleiche Stadtliste
+            tb["values"] = sorted(self.city_ids, key=dekey)
         if self.single_search.get() not in self.city_ids:
             self.single_search.set("")
         self.dest["values"] = ["Kein Ziel", *sorted(self.city_ids, key=dekey)]
@@ -1807,10 +2604,85 @@ class App(TelemetryMixin, tk.Tk):
         where = f" ({frames[-1].name}, Zeile {frames[-1].lineno})" if frames else ""
         messagebox.showerror("TruckDispo", f"Fehler: {value}{where} (Details im Log)")
 
+    def build_tour_frame(self, parent):
+        box = ttk.LabelFrame(parent, text="Tour prüfen", padding=6)
+        box.pack(fill="x", pady=(0, 5))
+        self.tour_start, self.tour_dest = tk.StringVar(), tk.StringVar()
+        self.tour_km, self.tour_price = tk.StringVar(), tk.StringVar()
+        self.tour_seeweg = tk.StringVar(value="0")  # Seeweg für Overlay-Restzeit, Standard 0
+        fields = [("Startort", self.tour_start), ("Zielort", self.tour_dest),
+                  ("Strecke (km)", self.tour_km), ("Gesamtpreis (€)", self.tour_price),
+                  ("Seeweg (km)", self.tour_seeweg)]
+        for r, (label, var) in enumerate(fields):
+            ttk.Label(box, text=label).grid(row=r, column=0, sticky="w")
+            if label in ("Startort", "Zielort"):  # Dropdown mit Filter beim Tippen, wie bei „Stadt nachschauen“
+                w = ttk.Combobox(box, textvariable=var, width=22)
+                w.grid(row=r, column=1, sticky="ew", pady=1)
+                self.tour_boxes = getattr(self, "tour_boxes", []) + [w]
+                self.livesearch(w, lambda: None)
+            else:
+                ttk.Entry(box, textvariable=var, width=22).grid(row=r, column=1, sticky="ew", pady=1)
+        btns = ttk.Frame(box)
+        btns.grid(row=len(fields), column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ttk.Button(btns, text="Prüfen", command=self.run_tour_check).pack(side="left")
+        ttk.Button(btns, text="Aktuellen Auftrag", command=self.fill_tour_from_job).pack(side="left", padx=5)
+        self.tour_result = tk.StringVar(value="")
+        ttk.Label(box, textvariable=self.tour_result, justify="left", wraplength=430).grid(
+            row=len(fields) + 1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        box.columnconfigure(1, weight=1)
+
+    def fill_tour_from_job(self):
+        cities = self.data.get("cities", {})
+        job = self.truck.get("job") if self.truck else None
+        start = self.live_city or self.last_city
+        if job and job.get("src") in cities:
+            start = job["src"]
+        if job and job.get("dst"):
+            self.tour_dest.set(clean_name(job["dst"], cities.get(job["dst"], job["dst"])))
+        if start:
+            self.tour_start.set(clean_name(start, cities.get(start, start)))
+        self.tour_seeweg.set("0")
+
+    def run_tour_check(self):
+        try:
+            km = float(self.tour_km.get().replace(",", "."))
+            price = float(self.tour_price.get().replace(",", "."))
+        except ValueError:
+            self.tour_result.set("Bitte Strecke (km) und Gesamtpreis (€) als Zahl eingeben.")
+            return
+        start = resolve_city(self.data, self.tour_start.get())
+        dest = resolve_city(self.data, self.tour_dest.get())
+        if not start or not dest or km <= 0:
+            self.tour_result.set("Startort oder Zielort nicht erkannt.")
+            return
+        has_load = any(r[0] == "Grün" for r in port_loads(self.data, dest, None, self.no_adr.get()))
+        t = tour_eval(self.data, start, dest, km, price, has_load)
+        lines = [t["text"]]
+        fmt = lambda pairs: ", ".join(f"{port_display(self.data, a)} → {port_display(self.data, b)}" for a, b in pairs)
+        if t["land"]:  # Landroute: Straße ist die Hauptroute, Fähren nur als Möglichkeit
+            if t["weitere"]:
+                lines.append("Mögliche Fähren: " + fmt(t["weitere"]))
+        elif t["faehren"]:
+            a, b = t["faehren"][0]
+            lines.append(f"⛴ Fähre: {port_display(self.data, a)} → {port_display(self.data, b)}")
+            if t["weitere"]:
+                lines.append("Weitere Fähren: " + fmt(t["weitere"]))
+        lines += [t["tipp"], t["fazit"]]
+        self.tour_result.set("\n".join(lines))
+        self.speak(tts_tour(clean_name(dest, self.data["cities"].get(dest, dest)), t["faehren"],
+                            float(t["text"].split(" ")[0].replace(",", ".")), "lohnt sich" in t["fazit"]))
+
     def open_log(self):
         log("")
         if os.name == "nt":
             os.startfile(LOG)
+
+    def open_diag(self):
+        """Fehlersuche-Datei öffnen; legt sie an, falls sie noch nicht existiert."""
+        if not DIAG_FILE.exists():
+            diag("Noch keine Analyse vorhanden: bitte TruckDispo neu starten.")
+        if os.name == "nt" and DIAG_FILE.exists():
+            os.startfile(DIAG_FILE)
 
     def settings(self, page=0):
         old = getattr(self, "settings_window", None)
@@ -1949,6 +2821,7 @@ class App(TelemetryMixin, tk.Tk):
             ttk.Label(f, text="F8: In-Game-Overlay ein/aus (auch während des Spiels)").pack(anchor="w")
             ttk.Label(f, text="F9: Overlay-Einstellungen öffnen (auch während des Spiels)").pack(anchor="w")
             ttk.Button(f, text="Log öffnen", command=self.open_log).pack(anchor="w", pady=10)
+            ttk.Button(f, text="Fehlersuche öffnen", command=self.open_diag).pack(anchor="w", pady=4)
             ttk.Label(f, wraplength=460, justify="left", text="Liest ausschließlich lokal installierte Spieldateien von Euro Truck Simulator 2 und American Truck Simulator aus. Live-Telemetrie: scs-telemetry 1.12.1, RenCloud, MIT-Lizenz, Copyright (c) 2014 Hans (Lizenztext liegt im Programmordner).").pack(anchor="w", pady=4)
             ttk.Label(f, text=f"TruckDispo {VERSION}\n© 2027 {AUTHOR}").pack(anchor="w")
 
@@ -2126,7 +2999,9 @@ class App(TelemetryMixin, tk.Tk):
         if not options:
             return ""
         _km, start, end, mode = options[0]
-        if mode != "aktiv":
+        if mode == "route":
+            return f"Auf der Strecke liegt eine Fähre von {start} nach {end}. "
+        if mode == "optional":
             return f"Als Alternative gäbe es auch eine Fähre von {start} nach {end}. "
         here = clean_name(live, self.data.get("cities", {}).get(live, live)) if live else ""
         if here and here.lower() in start.lower():
@@ -2164,11 +3039,26 @@ class App(TelemetryMixin, tk.Tk):
                 self.ferry_key_cache = key
                 self.ferry_text_cache = self._ferry_line(src_id, target)
             out["ferry"] = self.ferry_text_cache
+            nav = float((self.truck or {}).get("nav_time") or 0)
+            if nav > 0:  # echte Restfahrzeit aus dem Navi: 19 Spielsekunden = 1 echte Sekunde
+                real_sec = round(nav / 19.0)
+                if real_sec < 60:
+                    txt = f"⏱ {real_sec} Sek."
+                elif real_sec < 3600:
+                    txt = f"⏱ {max(1, round(real_sec / 60))} Min."
+                else:
+                    txt = f"⏱ {real_sec // 3600} Std. {(real_sec % 3600) // 60} Min."
+                out["title"] += " · " + txt
         else:
             name = self.single_search.get().strip()
             target = getattr(self, "city_ids", {}).get(name)
             if target:
                 out["title"] = f"Schnellsuche: {name}"
+            elif not name:  # freie Fahrt: aktueller Standort mit Firmen-Ampel
+                loc = self.last_city or self.live_city
+                if self.truck and loc in cities:
+                    target = loc
+                    out["title"] = f"📍 {clean_name(loc, cities[loc])}"
         if target and self.data.get("depots"):
             out.update(self._overlay_light(target, body))
         if self.truck:
@@ -2183,8 +3073,10 @@ class App(TelemetryMixin, tk.Tk):
         """Fähre nur, wenn sie wirklich nötig ist (Modus aktiv)."""
         options = ferry_options(self.data, src, dst, self.live_city or self.last_city)
         if not options or options[0][3] != "aktiv":
+            self._ferry_km_now = 0
             return ""
         _km, start, end, _mode = options[0]
+        self._ferry_km_now = _km or 0
         return f"⛴ {start} → {end}"
 
     def _overlay_light(self, city, body):
@@ -2344,6 +3236,25 @@ if __name__ == "__main__":
             encoding="utf-8")
         basis_out = Path("daten_basis_ets2.json" if code == "ets2" else "daten_basis_ats.json")
         basis_out.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        sys.exit(0)
+    if "--analyse" in sys.argv:  # einmalige Karten-Analyse für die Fehlersuche
+        dump_analysis(load(DATA, {}), DIAG_FILE)
+        print(f"Analyse ins Logbuch geschrieben: {DIAG_FILE}")
+        sys.exit(0)
+    if "--ferry-check" in sys.argv:  # python truckliste.py --ferry-check SRC DST
+        i = sys.argv.index("--ferry-check")
+        src_id, dst_id = sys.argv[i + 1], sys.argv[i + 2]
+        data = load(DATA, {})
+        if data.get("fmt") != DATA_FORMAT or "pos" not in data or "ferry_km" not in data:
+            print("daten.json ist veraltet (ohne Positionen/Wasser-km). Bitte TruckDispo einmal starten oder "
+                  "'python truckliste.py --basis' ausführen und dann erneut prüfen.")
+            sys.exit(1)
+        print(f"Start: {src_id} (Stadt: {port_city(data, src_id)}), Ziel: {dst_id} (Stadt: {port_city(data, dst_id)})")
+        print(f"Landweg verbunden: {same_landmass(data, src_id, dst_id)}")
+        for opt in ferry_options(data, src_id, dst_id, src_id):
+            print(f"Fähre: km={opt[0]} {opt[1]} -> {opt[2]} Modus={opt[3]}")
+        if not ferry_options(data, src_id, dst_id, src_id):
+            print("Keine Fähre gefunden.")
         sys.exit(0)
     if "--selftest" in sys.argv:
         buf = bytearray(7112)
